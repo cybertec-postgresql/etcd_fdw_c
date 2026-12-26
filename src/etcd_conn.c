@@ -7,7 +7,7 @@
  * HTTP keep-alive.  Requests are POSTed to the etcd v3 JSON gateway; on a
  * connection-level failure we fail over to the next configured endpoint.
  * When a user mapping carries credentials we authenticate lazily and cache
- * the returned token, re-authenticating once on an HTTP 401.
+ * the returned token, re-authenticating once when etcd refuses it.
  *
  *-------------------------------------------------------------------------
  */
@@ -15,6 +15,7 @@
 
 #include <curl/curl.h>
 
+#include "access/xact.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
 #include "utils/hsearch.h"
@@ -35,6 +36,7 @@ struct EtcdConn
 	int			cur_endpoint;	/* index of last-good endpoint */
 	char	   *token;			/* auth token or NULL (in cache context) */
 	bool		invalidated;	/* server/user mapping changed; rebuild on next use */
+	EtcdConn   *next_retired;	/* link in RetiredConns */
 	/* connection parameters copied into the cache context */
 	bool		use_tls;
 	char	   *cafile;
@@ -66,21 +68,81 @@ static HTAB *ConnectionHash = NULL;
 static MemoryContext EtcdCacheContext = NULL;
 static bool curl_initialized = false;
 
+/*
+ * Invalidated connections that have been replaced in the cache but may still be
+ * referenced by an executing statement; freed at end of transaction.
+ */
+static EtcdConn *RetiredConns = NULL;
+
 /* ----- libcurl response accumulation ----- */
 
 typedef struct RecvBuf
 {
 	StringInfoData buf;
+	ErrorData  *error;			/* error caught in recv_callback, or NULL */
 } RecvBuf;
 
+static void
+init_recvbuf(RecvBuf *rb)
+{
+	initStringInfo(&rb->buf);
+	rb->error = NULL;
+}
+
+/*
+ * Append received data.  Growing the buffer can fail (out of memory, or a
+ * response beyond the 1GB allocation limit), and letting that error longjmp out
+ * through libcurl would leave the cached handle unusable.  Catch it, make
+ * libcurl abort the transfer, and let the caller re-throw.
+ */
 static size_t
 recv_callback(char *ptr, size_t size, size_t nmemb, void *userdata)
 {
 	RecvBuf    *rb = (RecvBuf *) userdata;
 	size_t		total = size * nmemb;
+	MemoryContext cx = CurrentMemoryContext;
 
-	appendBinaryStringInfo(&rb->buf, ptr, (int) total);
-	return total;
+	PG_TRY();
+	{
+		appendBinaryStringInfo(&rb->buf, ptr, (int) total);
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(cx);
+		rb->error = CopyErrorData();
+		FlushErrorState();
+	}
+	PG_END_TRY();
+
+	return rb->error == NULL ? total : 0;
+}
+
+/*
+ * libcurl progress callback, invoked at least about once per second: abort the
+ * transfer when a query cancel or backend termination is waiting, so a stalled
+ * etcd node cannot make a statement uninterruptible for request_timeout_ms.
+ */
+static int
+progress_callback(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
+				  curl_off_t ultotal, curl_off_t ulnow)
+{
+	return (QueryCancelPending || ProcDiePending) &&
+		InterruptHoldoffCount == 0 &&
+		QueryCancelHoldoffCount == 0 &&
+		CritSectionCount == 0;
+}
+
+/* Options every handle needs: response capture, timeouts, interruptibility. */
+static void
+apply_transfer_opts(CURL *c, EtcdConn *conn, RecvBuf *rb)
+{
+	curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, recv_callback);
+	curl_easy_setopt(c, CURLOPT_WRITEDATA, rb);
+	curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, progress_callback);
+	curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+	curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, conn->connect_timeout_ms);
+	curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, conn->request_timeout_ms);
+	curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
 }
 
 /* Free a cached connection (libcurl handle + its cache-context allocations). */
@@ -113,8 +175,8 @@ free_conn(EtcdConn *conn)
  * invalidation callbacks (ALTER/DROP of a server or user mapping) and by
  * etcd_fdw_disconnect().  We only set a flag here — we must NOT free a
  * connection that a running statement may still be holding a pointer to.  The
- * actual free + reconnect happens lazily in etcd_conn_get(), at statement
- * start, when nothing references the old connection.  Returns the count marked.
+ * reconnect happens lazily in etcd_conn_get(); the old connection is freed at
+ * end of transaction.  Returns the count marked.
  */
 int
 etcd_conn_disconnect_all(void)
@@ -144,6 +206,23 @@ etcd_conn_invalidate(Datum arg, int cacheid, uint32 hashvalue)
 	(void) etcd_conn_disconnect_all();
 }
 
+/* At end of transaction no statement can reference a retired connection. */
+static void
+etcd_conn_xact_callback(XactEvent event, void *arg)
+{
+	if (event != XACT_EVENT_COMMIT && event != XACT_EVENT_ABORT &&
+		event != XACT_EVENT_PREPARE)
+		return;
+
+	while (RetiredConns != NULL)
+	{
+		EtcdConn   *conn = RetiredConns;
+
+		RetiredConns = conn->next_retired;
+		free_conn(conn);
+	}
+}
+
 void
 etcd_conn_init(void)
 {
@@ -165,8 +244,11 @@ etcd_conn_init(void)
 
 	if (!callbacks_registered)
 	{
+		/* the wrapper's options are defaults for every server */
+		CacheRegisterSyscacheCallback(FOREIGNDATAWRAPPEROID, etcd_conn_invalidate, (Datum) 0);
 		CacheRegisterSyscacheCallback(FOREIGNSERVEROID, etcd_conn_invalidate, (Datum) 0);
 		CacheRegisterSyscacheCallback(USERMAPPINGOID, etcd_conn_invalidate, (Datum) 0);
+		RegisterXactCallback(etcd_conn_xact_callback, NULL);
 		callbacks_registered = true;
 	}
 }
@@ -258,19 +340,23 @@ etcd_conn_get(EtcdFdwOptions *opts)
 	key.userid = opts->userid;
 
 	entry = hash_search(ConnectionHash, &key, HASH_ENTER, &found);
+	if (!found)
+		entry->conn = NULL;		/* keep the entry sane if make_conn fails */
 
 	/*
-	 * Rebuild an invalidated connection now, at statement start, where no live
-	 * statement still references the old one (the invalidation callback only
-	 * flags it; it never frees, to avoid a use-after-free of a held pointer).
+	 * Replace an invalidated connection.  We can be running inside another
+	 * statement that still holds a pointer to the old one (another scan node of
+	 * the same plan, or an outer query calling a function), so it is only
+	 * retired here and freed at end of transaction.
 	 */
-	if (found && entry->conn != NULL && entry->conn->invalidated)
+	if (entry->conn != NULL && entry->conn->invalidated)
 	{
-		free_conn(entry->conn);
+		entry->conn->next_retired = RetiredConns;
+		RetiredConns = entry->conn;
 		entry->conn = NULL;
 	}
 
-	if (!found || entry->conn == NULL)
+	if (entry->conn == NULL)
 		entry->conn = make_conn(opts);
 
 	return entry->conn;
@@ -288,11 +374,7 @@ apply_common_opts(EtcdConn *conn, const char *url, struct curl_slist *headers,
 	curl_easy_setopt(c, CURLOPT_POSTFIELDS, body);
 	curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, (long) strlen(body));
 	curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
-	curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, recv_callback);
-	curl_easy_setopt(c, CURLOPT_WRITEDATA, rb);
-	curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, conn->connect_timeout_ms);
-	curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, conn->request_timeout_ms);
-	curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+	apply_transfer_opts(c, conn, rb);
 
 	if (conn->use_tls)
 	{
@@ -312,19 +394,22 @@ apply_common_opts(EtcdConn *conn, const char *url, struct curl_slist *headers,
 /*
  * Perform a single POST against a specific base URL.  Returns true on a
  * completed HTTP exchange (status set), false on transport failure (so the
- * caller can fail over).  On false, *errbuf describes the transport error.
+ * caller can fail over).  On false, *errbuf describes the transport error and
+ * *maybe_sent tells whether etcd may have received (and executed) the request.
  */
 static bool
 do_post(EtcdConn *conn, const char *base, const char *path,
-		const char *body, EtcdHttpResponse *resp, char *errbuf, size_t errlen)
+		const char *body, EtcdHttpResponse *resp, char *errbuf, size_t errlen,
+		bool *maybe_sent)
 {
 	CURLcode	rc;
 	struct curl_slist *headers = NULL;
 	RecvBuf		rb;
 	char	   *url = psprintf("%s%s", base, path);
 	long		status = 0;
+	long		request_size = 0;
 
-	initStringInfo(&rb.buf);
+	init_recvbuf(&rb);
 
 	headers = curl_slist_append(headers, "Content-Type: application/json");
 	if (conn->token)
@@ -340,9 +425,17 @@ do_post(EtcdConn *conn, const char *base, const char *path,
 
 	rc = curl_easy_perform(conn->curl);
 	curl_easy_getinfo(conn->curl, CURLINFO_RESPONSE_CODE, &status);
+	curl_easy_getinfo(conn->curl, CURLINFO_REQUEST_SIZE, &request_size);
+	*maybe_sent = (request_size > 0);
 
 	curl_slist_free_all(headers);
 	pfree(url);
+
+	if (rb.error)
+		ReThrowError(rb.error);
+
+	/* if progress_callback aborted the transfer, this does not return */
+	CHECK_FOR_INTERRUPTS();
 
 	if (rc != CURLE_OK)
 	{
@@ -388,9 +481,10 @@ authenticate(EtcdConn *conn)
 		const char *base = (char *) list_nth(conn->endpoints, idx);
 		EtcdHttpResponse resp;
 		char		errbuf[CURL_ERROR_SIZE];
+		bool		maybe_sent;
 
 		if (!do_post(conn, base, "/v3/auth/authenticate", body, &resp,
-					 errbuf, sizeof(errbuf)))
+					 errbuf, sizeof(errbuf), &maybe_sent))
 			continue;			/* node down: try the next endpoint */
 
 		if (resp.status == 200)
@@ -414,7 +508,7 @@ authenticate(EtcdConn *conn)
 			pfree(resp.body);
 	}
 
-	pfree(body);					/* cJSON_PrintUnformatted uses malloc */
+	pfree(body);
 	return got;
 }
 
@@ -428,11 +522,11 @@ match_certinfo(const char *line, const char *key, char **dst)
 		*dst = pstrdup(line + klen + 1);
 }
 
-EtcdCertChain *
-etcd_conn_probe_certinfo(EtcdConn *conn)
+/* Read the certificate chain presented by one endpoint. */
+static EtcdCertChain *
+probe_endpoint_certinfo(EtcdConn *conn, const char *base)
 {
 	EtcdCertChain *chain = palloc0(sizeof(EtcdCertChain));
-	const char *base = (char *) list_nth(conn->endpoints, conn->cur_endpoint);
 	char	   *url = psprintf("%s/v3/maintenance/status", base);
 	struct curl_slist *headers = NULL;
 	struct curl_certinfo *ci = NULL;
@@ -454,18 +548,14 @@ etcd_conn_probe_certinfo(EtcdConn *conn)
 		return chain;
 	}
 
-	initStringInfo(&rb.buf);
+	init_recvbuf(&rb);
 	headers = curl_slist_append(headers, "Content-Type: application/json");
 
 	curl_easy_setopt(c, CURLOPT_URL, url);
 	curl_easy_setopt(c, CURLOPT_POST, 1L);
 	curl_easy_setopt(c, CURLOPT_POSTFIELDS, "{}");
 	curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers);
-	curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, recv_callback);
-	curl_easy_setopt(c, CURLOPT_WRITEDATA, &rb);
-	curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS, conn->connect_timeout_ms);
-	curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, conn->request_timeout_ms);
-	curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+	apply_transfer_opts(c, conn, &rb);
 	curl_easy_setopt(c, CURLOPT_CERTINFO, 1L);
 	/* inspect the presented cert regardless of trust, so expiry is visible */
 	curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
@@ -511,7 +601,32 @@ etcd_conn_probe_certinfo(EtcdConn *conn)
 	curl_slist_free_all(headers);
 	curl_easy_cleanup(c);
 	pfree(url);
+
+	if (rb.error)
+		ReThrowError(rb.error);
+	CHECK_FOR_INTERRUPTS();
+
 	pfree(rb.buf.data);
+	return chain;
+}
+
+EtcdCertChain *
+etcd_conn_probe_certinfo(EtcdConn *conn)
+{
+	EtcdCertChain *chain = NULL;
+	int			n = list_length(conn->endpoints);
+	int			tried;
+
+	/* one dead node must not hide the certificate the others present */
+	for (tried = 0; tried < n; tried++)
+	{
+		int			idx = (conn->cur_endpoint + tried) % n;
+
+		chain = probe_endpoint_certinfo(conn,
+										(char *) list_nth(conn->endpoints, idx));
+		if (chain->ok)
+			break;
+	}
 	return chain;
 }
 
@@ -522,61 +637,132 @@ status_is_retryable(long status)
 	return status >= 500 || status == 429;
 }
 
+/*
+ * Did etcd refuse our auth token?  Normally that is a 401, but a token issued
+ * before a change to users or roles (JWT tokens carry the auth revision) is
+ * refused with a plain 400.
+ */
+static bool
+token_rejected(const EtcdHttpResponse *resp)
+{
+	return resp->status == 401 ||
+		(resp->status == 400 && resp->body != NULL &&
+		 strstr(resp->body, "revision of auth store is old") != NULL);
+}
+
+/*
+ * Does this retryable status guarantee that the request was not executed?  429
+ * is a refusal up front, and so is "no leader".  Any other 5xx (such as "request
+ * timed out" or "leader changed") may still be committed.
+ */
+static bool
+status_means_not_executed(const EtcdHttpResponse *resp)
+{
+	return resp->status == 429 ||
+		(resp->body != NULL && strstr(resp->body, "etcdserver: no leader") != NULL);
+}
+
+/* Describe a retryable HTTP failure, including etcd's own message if any. */
+static void
+describe_http_failure(const EtcdHttpResponse *resp, const char *base,
+					  char *errbuf, size_t errlen)
+{
+	cJSON	   *root = resp->body ? cJSON_Parse(resp->body) : NULL;
+	const char *msg = root ? etcd_json_get_string(root, "message") : NULL;
+
+	snprintf(errbuf, errlen, "HTTP %ld from %s%s%s", resp->status, base,
+			 msg ? ": " : "", msg ? msg : "");
+	if (root)
+		cJSON_Delete(root);
+}
+
+static void
+unknown_outcome_error(const char *last_err)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_TRANSACTION_RESOLUTION_UNKNOWN),
+			 errmsg("etcd_fdw: could not determine whether etcd applied a write"),
+			 errdetail("last error: %s", last_err),
+			 errhint("Check the current state in etcd before repeating the operation.")));
+}
+
 EtcdHttpResponse
-etcd_conn_post(EtcdConn *conn, const char *path, const char *json_body)
+etcd_conn_post(EtcdConn *conn, const char *path, const char *json_body,
+			   bool repeatable)
 {
 	EtcdHttpResponse resp = {0};
 	int			n = list_length(conn->endpoints);
-	int			attempt;
-	int			max_attempts = (int) conn->max_retries + 1;
+	long		attempt;
+	long		max_attempts = conn->max_retries + 1;
 	char		last_err[CURL_ERROR_SIZE] = "no endpoint reachable";
-
-	/* If credentials are configured but we have no token yet, get one. */
-	if (conn->username && conn->token == NULL)
-		(void) authenticate(conn);
 
 	/*
 	 * Resilience: walk the whole endpoint list, failing over not just on
 	 * transport errors but also on HTTP 5xx/429 (etcd briefly unavailable, e.g.
 	 * a leader election).  If a full pass turns up nothing usable, back off and
 	 * retry the list up to max_retries times so a short outage is ridden out.
+	 *
+	 * A request that is not repeatable is only sent again when the failed
+	 * attempt certainly was not executed.
 	 */
 	for (attempt = 0; attempt < max_attempts; attempt++)
 	{
+		int			start;
 		int			tried;
+
+		/* If credentials are configured but we have no token yet, get one. */
+		if (conn->username && conn->token == NULL)
+			(void) authenticate(conn);
+
+		/* cur_endpoint can change below; the walk must not depend on it */
+		start = conn->cur_endpoint;
 
 		for (tried = 0; tried < n; tried++)
 		{
-			int			idx = (conn->cur_endpoint + tried) % n;
+			int			idx = (start + tried) % n;
 			const char *base = (char *) list_nth(conn->endpoints, idx);
+			bool		reauthenticated = false;
+			bool		maybe_sent;
+			bool		ok;
 
-			if (!do_post(conn, base, path, json_body, &resp,
-						 last_err, sizeof(last_err)))
+	send:
+			ok = do_post(conn, base, path, json_body, &resp,
+						 last_err, sizeof(last_err), &maybe_sent);
+			if (!ok)
+			{
+				if (maybe_sent && !repeatable)
+					unknown_outcome_error(last_err);
 				continue;		/* transport failure: try the next endpoint */
+			}
 
-			conn->cur_endpoint = idx;
-
-			/* Transparent single re-auth on 401. */
-			if (resp.status == 401 && conn->username)
+			/* Transparent single re-auth when the token is refused. */
+			if (conn->username && !reauthenticated && token_rejected(&resp))
 			{
 				pfree(resp.body);
 				resp.body = NULL;
+				if (conn->token)
+					pfree(conn->token);
 				conn->token = NULL;
-				if (!authenticate(conn) ||
-					!do_post(conn, base, path, json_body, &resp,
-							 last_err, sizeof(last_err)))
-					continue;	/* re-auth failed; try next endpoint */
+				if (!authenticate(conn))
+				{
+					strlcpy(last_err, "re-authentication failed", sizeof(last_err));
+					continue;	/* try next endpoint */
+				}
+				reauthenticated = true;
+				goto send;
 			}
 
 			if (status_is_retryable(resp.status))
 			{
-				snprintf(last_err, sizeof(last_err), "HTTP %ld from %s",
-						 resp.status, base);
+				describe_http_failure(&resp, base, last_err, sizeof(last_err));
+				if (!repeatable && !status_means_not_executed(&resp))
+					unknown_outcome_error(last_err);
 				pfree(resp.body);
 				resp.body = NULL;
 				continue;		/* server-side unavailable: fail over */
 			}
 
+			conn->cur_endpoint = idx;
 			return resp;		/* 2xx or a definitive 4xx */
 		}
 
@@ -584,14 +770,14 @@ etcd_conn_post(EtcdConn *conn, const char *path, const char *json_body)
 		if (attempt + 1 < max_attempts && conn->retry_backoff_ms > 0)
 		{
 			CHECK_FOR_INTERRUPTS();
-			pg_usleep((long) (attempt + 1) * conn->retry_backoff_ms * 1000L);
+			pg_usleep((attempt + 1) * conn->retry_backoff_ms * 1000L);
 		}
 		CHECK_FOR_INTERRUPTS();
 	}
 
 	ereport(ERROR,
 			(errcode(ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION),
-			 errmsg("etcd_fdw: no etcd endpoint available after %d attempt(s)",
+			 errmsg("etcd_fdw: no etcd endpoint available after %ld attempt(s)",
 					max_attempts),
 			 errdetail("last error: %s", last_err)));
 	return resp;				/* unreachable */

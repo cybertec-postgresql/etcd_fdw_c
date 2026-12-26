@@ -28,7 +28,8 @@ CREATE FOREIGN TABLE cfg (key text COLLATE "C", value text)
 ```
 
 With `strip_prefix 'false'` (default) the `key` column is the full etcd key, and
-the table is still scoped to the prefix range.
+the table is still scoped to the prefix range: writing a key outside it is an
+error.
 
 An empty prefix maps the whole keyspace.
 
@@ -47,6 +48,12 @@ range/prefix/ORDER BY are evaluated locally by PostgreSQL.
 etcd's JSON gateway transports keys and values as base64; `etcd_fdw` encodes and
 decodes transparently. Use a `bytea` `value` column for arbitrary binary data;
 `text` is appropriate for UTF-8/string values.
+
+Data that is not valid in the database encoding raises an error when it is read
+through a `text` column.
+
+etcd has no `NULL`: a `NULL` written to `value` is stored as an empty value, and
+an empty value is read as an empty string.
 
 > Keys containing NUL bytes are not representable through `text` columns and are
 > not supported.

@@ -25,7 +25,8 @@ will be removed.
 A single `UPDATE` or `DELETE` of one row is executed as one etcd transaction
 (`/v3/kv/txn`): the comparison and the write happen atomically inside etcd. A
 key rename (`UPDATE ... SET key = ...`) performs the new `Put` and the old
-`Delete` in the same etcd transaction.
+`Delete` in the same etcd transaction. Renaming to a key that already exists
+fails with a unique violation (SQLSTATE `23505`) and changes nothing.
 
 ## Optimistic concurrency
 
@@ -42,9 +43,12 @@ ERROR:  etcd_fdw: row was modified concurrently in etcd
 (SQLSTATE `40001`, serialization failure) — retry the statement.
 
 If the table has **no** `mod_revision` column, modifications are applied
-unconditionally (last writer wins) with no concurrency check.
+unconditionally (last writer wins) with no concurrency check. An `UPDATE` fails
+if the key was deleted in the meantime and the table lacks a `value` or `lease`
+column, because etcd then has nothing to preserve for it.
 
 ## INSERT semantics
 
 `INSERT` maps to an etcd `Put`, which is an **upsert**: inserting a key that
 already exists overwrites its value rather than raising a duplicate-key error.
+Use `INSERT ... ON CONFLICT DO NOTHING` to keep existing keys.

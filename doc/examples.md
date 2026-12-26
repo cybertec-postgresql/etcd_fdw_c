@@ -421,7 +421,8 @@ UPDATE app_config SET value = '5433' WHERE key = 'port';
 ### Example 30 — Rename a key
 
 Changing the `key` does a `Put` of the new key and a `Delete` of the old one in
-a single etcd transaction, so the rename is atomic.
+a single etcd transaction, so the rename is atomic. It fails if the new key
+already exists.
 
 ```sql
 UPDATE app_config SET key = 'db_port' WHERE key = 'port';

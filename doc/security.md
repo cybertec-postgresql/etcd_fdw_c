@@ -26,7 +26,9 @@ OPTIONS (..., certfile '/etc/pki/etcd/client.crt', keyfile '/etc/pki/etcd/client
 ```
 
 The certificate/key files are read by the PostgreSQL backend process and must be
-readable by the `postgres` OS user.
+readable by the `postgres` OS user. For that reason only superusers and roles with
+the privileges of `pg_read_server_files` can set `cafile`, `certfile` and
+`keyfile`, or alter the options of a server that has them.
 
 ## etcd RBAC authentication
 
@@ -39,7 +41,8 @@ CREATE USER MAPPING FOR app_role SERVER etcd
 
 `etcd_fdw` authenticates lazily against `/v3/auth/authenticate`, caches the
 returned token per backend connection, sends it in the `Authorization` header,
-and transparently re-authenticates once on an HTTP 401.
+and transparently re-authenticates once when etcd refuses the token (expired, or
+issued before a change to etcd's users and roles).
 
 Map different PostgreSQL roles to different etcd users to scope access according
 to etcd's role-based permissions. Credentials live in the catalog like any other

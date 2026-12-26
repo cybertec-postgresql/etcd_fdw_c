@@ -34,7 +34,7 @@ SHLIB_LINK += $(shell pkg-config --libs libcrypto 2>/dev/null || echo -lcrypto)
 PG_CPPFLAGS += $(shell pkg-config --cflags libcrypto 2>/dev/null)
 
 # Regression suites. Require a reachable etcd (see test/scripts).
-REGRESS = basic pushdown dml join lease import analyze errors
+REGRESS = basic pushdown dml join lease import analyze errors correctness
 REGRESS_OPTS = --inputdir=test --outputdir=test --load-extension=etcd_fdw
 
 PG_CONFIG ?= pg_config

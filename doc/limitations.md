@@ -5,9 +5,12 @@
   [transactions.md](transactions.md).
 - **INSERT is an upsert.** Inserting an existing key overwrites it (etcd `Put`
   semantics); no duplicate-key error.
-- **Bulk inserts are coalesced into batches of ~100 rows**, each applied as one
+- **Bulk inserts are coalesced into batches of up to 100 rows**, each applied as one
   etcd transaction to stay under etcd's default `--max-txn-ops` (128). A batch
-  is atomic; a multi-batch statement is not atomic across batches.
+  is atomic; a multi-batch statement is not atomic across batches. A batch of
+  more than 1MB is split further.
+- **`RETURNING` shows the row as written by the statement**, so columns that etcd
+  computes (`mod_revision`, `version`, ...) are not up to date in it.
 - **Range/prefix/ORDER BY pushdown requires `COLLATE "C"`** on the `key` column,
   because etcd orders by raw bytes. With other collations these are evaluated
   locally (still correct, just less efficient). See [pushdown.md](pushdown.md).

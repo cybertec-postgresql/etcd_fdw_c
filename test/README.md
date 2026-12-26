@@ -68,6 +68,7 @@ docker compose -f test/docker/docker-compose.yml down -v
 | `import` | `IMPORT FOREIGN SCHEMA` |
 | `analyze` | `ANALYZE` row estimates |
 | `errors` | option validation, unreachable endpoint, non-updatable table |
+| `correctness` | pushdown and writes must not change results or hidden data |
 
 TLS and etcd RBAC authentication need a specially configured etcd, so they run
 outside the pg_regress matrix via:

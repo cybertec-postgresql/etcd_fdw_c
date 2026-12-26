@@ -33,7 +33,7 @@ A few invariants hold across all scripts:
 The standard regression suites are listed in the `Makefile`:
 
 ```makefile
-REGRESS = basic pushdown dml join lease import analyze errors
+REGRESS = basic pushdown dml join lease import analyze errors correctness
 REGRESS_OPTS = --inputdir=test --outputdir=test --load-extension=etcd_fdw
 ```
 
@@ -50,6 +50,7 @@ Each suite is a `test/sql/<name>.sql` script whose output is diffed against
 | `import` | `IMPORT FOREIGN SCHEMA` discovering one table per immediate child prefix, then querying the generated tables. |
 | `analyze` | `ANALYZE` populating row estimates from etcd key counts. |
 | `errors` | Negative paths: bogus options, non-positive timeouts, an unreachable endpoint failing fast, and tables without a `key` column being non-updatable. |
+| `correctness` | Cases where pushdown or the write path must not change results: `LIMIT` with joins and other orderings, `COLLATE` clauses, prefix scoping, `RETURNING`, `ON CONFLICT DO NOTHING`, duplicate keys and large batches, preserving hidden values and leases, encodings and column types. |
 
 TLS and etcd RBAC need a specially configured cluster, so they are not part of
 the pg_regress matrix; they run as a dedicated job (see `run-auth-tls.sh` below).

@@ -105,7 +105,9 @@ collation_is_deterministic_eq(Oid coll)
 }
 
 /*
- * Try to interpret a clause as a pushable constraint on the key column.
+ * Try to interpret a clause as a pushable constraint on the key column.  What
+ * counts is the collation the operator uses, which an explicit COLLATE can make
+ * different from the column's.
  * On success, returns true and fills the bound parameters; pushed clauses are
  * exact (no recheck required).  *handled tells whether the clause was pushed.
  */
@@ -131,7 +133,8 @@ typedef struct BoundState
 
 /*
  * etcd uses range_end == "\0" (a single NUL byte) as a sentinel meaning "to the
- * end of the keyspace".  It must never be compared as an ordinary (tiny) key.
+ * end of the keyspace".  As the end of a prefix range it must never be compared
+ * as an ordinary (tiny) key.
  */
 static bool
 is_keyspace_end(const char *k, int klen)
@@ -152,9 +155,6 @@ tighten_lo(BoundState *b, char *k, int klen)
 static void
 tighten_hi(BoundState *b, char *k, int klen)
 {
-	/* "to the end of the keyspace" imposes no real upper bound */
-	if (is_keyspace_end(k, klen))
-		return;
 	if (b->hi_inf)
 	{
 		b->hi = k;
@@ -166,6 +166,19 @@ tighten_hi(BoundState *b, char *k, int klen)
 		b->hi = k;
 		b->hilen = klen;
 	}
+}
+
+/* narrow the bounds to keys starting with the given (full) prefix */
+static void
+tighten_prefix(BoundState *b, char *pfx, int plen)
+{
+	int			endlen;
+	char	   *end = etcd_prefix_range_end(pfx, plen, &endlen);
+
+	tighten_lo(b, pfx, plen);
+	/* "to the end of the keyspace" imposes no real upper bound */
+	if (!is_keyspace_end(end, endlen))
+		tighten_hi(b, end, endlen);
 }
 
 /* is key strictly below the upper bound? (always true when hi is infinite) */
@@ -257,7 +270,7 @@ classify_clause(EtcdRelInfo *ri, Index relid, Expr *clause, BoundState *b)
 		opn = get_opname(saop->opno);
 		if (opn == NULL || strcmp(opn, "=") != 0)
 			return false;
-		if (!collation_is_deterministic_eq(ri->key_collation))
+		if (!collation_is_deterministic_eq(saop->inputcollid))
 			return false;
 		if (b->in_present)		/* only one IN clause is pushed */
 			return false;
@@ -282,6 +295,8 @@ classify_clause(EtcdRelInfo *ri, Index relid, Expr *clause, BoundState *b)
 				continue;
 			ev = TextDatumGetCString(elems[i]);
 			b->inkeys[b->nin] = map_key(ri->opts, ev, (int) strlen(ev), &evlen);
+			if (evlen == 0)
+				continue;		/* etcd has no empty key */
 			b->inlens[b->nin] = evlen;
 			b->nin++;
 		}
@@ -351,17 +366,10 @@ classify_clause(EtcdRelInfo *ri, Index relid, Expr *clause, BoundState *b)
 	/* ^@ : starts-with (needs byte ordering) */
 	if (strcmp(opname, "^@") == 0 && var_on_left)
 	{
-		char	   *pfx;
-		int			plen;
-		char	   *end;
-		int			endlen;
-
-		if (!collation_is_byteordered(ri->key_collation))
+		if (!collation_is_byteordered(op->inputcollid))
 			return false;
-		pfx = map_key(ri->opts, cval, clen, &plen);
-		tighten_lo(b, pfx, plen);
-		end = etcd_prefix_range_end(pfx, plen, &endlen);
-		tighten_hi(b, end, endlen);
+		fk = map_key(ri->opts, cval, clen, &klen);
+		tighten_prefix(b, fk, klen);
 		return true;
 	}
 
@@ -370,25 +378,20 @@ classify_clause(EtcdRelInfo *ri, Index relid, Expr *clause, BoundState *b)
 	{
 		char	   *upat;
 		int			ulen;
-		char	   *fkk;
-		char	   *end;
-		int			endlen;
 
-		if (!collation_is_byteordered(ri->key_collation))
+		if (!collation_is_byteordered(op->inputcollid))
 			return false;
 		if (!like_to_prefix(cval, clen, &upat, &ulen))
 			return false;
-		fkk = map_key(ri->opts, upat, ulen, &klen);
-		tighten_lo(b, fkk, klen);
-		end = etcd_prefix_range_end(fkk, klen, &endlen);
-		tighten_hi(b, end, endlen);
+		fk = map_key(ri->opts, upat, ulen, &klen);
+		tighten_prefix(b, fk, klen);
 		return true;
 	}
 
 	/* equality (deterministic collations only) */
 	if (strcmp(opname, "=") == 0)
 	{
-		if (!collation_is_deterministic_eq(ri->key_collation))
+		if (!collation_is_deterministic_eq(op->inputcollid))
 			return false;
 		fk = map_key(ri->opts, cval, clen, &klen);
 		if (b->has_eq)
@@ -406,7 +409,7 @@ classify_clause(EtcdRelInfo *ri, Index relid, Expr *clause, BoundState *b)
 	}
 
 	/* range comparisons require byte ordering */
-	if (!collation_is_byteordered(ri->key_collation))
+	if (!collation_is_byteordered(op->inputcollid))
 		return false;
 
 	/* normalise operator if the Var is on the right */
@@ -560,8 +563,12 @@ etcd_deparse_analyze(PlannerInfo *root, RelOptInfo *baserel,
 	}
 	else if (b.has_eq)
 	{
-		/* single key, but only if it falls inside the remaining range */
-		if (cmp_bytes(b.eqkey, b.eqlen, b.lo, b.lolen) >= 0 &&
+		/*
+		 * single key, but only if it falls inside the remaining range (and is
+		 * not empty: etcd has no such key, and refuses to look for it)
+		 */
+		if (b.eqlen > 0 &&
+			cmp_bytes(b.eqkey, b.eqlen, b.lo, b.lolen) >= 0 &&
 			below_hi(&b, b.eqkey, b.eqlen))
 		{
 			spec->single_key = true;
@@ -573,8 +580,14 @@ etcd_deparse_analyze(PlannerInfo *root, RelOptInfo *baserel,
 	}
 	else
 	{
-		/* empty only when a real (finite) hi is at or below lo */
-		if (!b.hi_inf && cmp_bytes(b.lo, b.lolen, b.hi, b.hilen) >= 0)
+		/*
+		 * Empty only when a real (finite) hi is at or below lo.  A finite "\0"
+		 * (from key <= '') only admits the empty key, which cannot exist; it
+		 * must not reach etcd, where it means "no upper bound".
+		 */
+		if (!b.hi_inf &&
+			(cmp_bytes(b.lo, b.lolen, b.hi, b.hilen) >= 0 ||
+			 is_keyspace_end(b.hi, b.hilen)))
 			spec->empty = true;
 		else
 		{
@@ -625,6 +638,7 @@ etcd_serialize_spec(EtcdScanSpec *spec)
 		keys = lappend(keys, makeString(etcd_b64_encode(spec->keys[i],
 														spec->keylens[i])));
 	l = lappend(l, keys);		/* nested list (may be NIL) */
+	l = lappend(l, spec->used_attrs);	/* nested integer list */
 	return l;
 }
 
@@ -666,6 +680,8 @@ etcd_deserialize_spec(List *list)
 			i++;
 		}
 	}
+
+	spec->used_attrs = (List *) list_nth(list, 8);
 
 	return spec;
 }

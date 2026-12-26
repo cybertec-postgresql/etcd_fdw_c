@@ -7,7 +7,10 @@
  */
 #include "postgres.h"
 
+#include <limits.h>
+
 #include "access/reloptions.h"
+#include "catalog/pg_authid.h"
 #include "catalog/pg_foreign_data_wrapper.h"
 #include "catalog/pg_foreign_server.h"
 #include "catalog/pg_foreign_table.h"
@@ -15,6 +18,7 @@
 #include "commands/defrem.h"
 #include "foreign/foreign.h"
 #include "miscadmin.h"
+#include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/syscache.h"
 #include "utils/varlena.h"
@@ -22,7 +26,7 @@
 #include "options.h"
 
 /* Defaults */
-#define ETCD_DEFAULT_ENDPOINT		"http://127.0.0.1:2379"
+#define ETCD_DEFAULT_ENDPOINT		"127.0.0.1:2379"
 #define ETCD_DEFAULT_CONNECT_MS		3000
 #define ETCD_DEFAULT_REQUEST_MS		30000
 #define ETCD_DEFAULT_MAX_RETRIES	2
@@ -75,9 +79,85 @@ is_valid_option(const char *name, Oid context)
 	return false;
 }
 
+/* Is val a plain decimal integer in [minval, INT_MAX]? */
+static bool
+is_valid_int(const char *val, int minval)
+{
+	char	   *end;
+	long		n;
+
+	errno = 0;
+	n = strtol(val, &end, 10);
+	return errno == 0 && end != val && *end == '\0' &&
+		n >= minval && n <= INT_MAX;
+}
+
+/*
+ * Split "a,b , c" into a List of palloc'd trimmed base URLs.  Entries without a
+ * scheme get https:// if TLS is enabled, else http://.
+ */
+static List *
+split_endpoints(const char *raw, bool use_tls)
+{
+	List	   *result = NIL;
+	char	   *copy = pstrdup(raw);
+	char	   *tok;
+	char	   *saveptr = NULL;
+
+	for (tok = strtok_r(copy, ",", &saveptr); tok != NULL;
+		 tok = strtok_r(NULL, ",", &saveptr))
+	{
+		int			len;
+
+		/*
+		 * Trim surrounding blanks, and trailing slashes too: request paths start
+		 * with one, and etcd answers "//v3/..." with a redirect.
+		 */
+		while (*tok == ' ' || *tok == '\t')
+			tok++;
+		len = (int) strlen(tok);
+		while (len > 0 && (tok[len - 1] == ' ' || tok[len - 1] == '\t' ||
+						   tok[len - 1] == '/'))
+			tok[--len] = '\0';
+		if (*tok == '\0')
+			continue;
+
+		if (strstr(tok, "://") == NULL)
+			result = lappend(result, psprintf("%s://%s",
+											  use_tls ? "https" : "http", tok));
+		else
+			result = lappend(result, pstrdup(tok));
+	}
+	return result;
+}
+
+/*
+ * With use_tls, credentials and data must never travel in the clear, so refuse
+ * endpoints that are explicitly something other than https://.
+ */
+static void
+check_tls_endpoints(List *endpoints)
+{
+	ListCell   *lc;
+
+	foreach(lc, endpoints)
+	{
+		const char *url = (const char *) lfirst(lc);
+
+		if (pg_strncasecmp(url, "https://", strlen("https://")) != 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
+					 errmsg("etcd_fdw: endpoint \"%s\" does not use TLS, but \"use_tls\" is enabled",
+							url),
+					 errhint("Use an https:// endpoint, or disable \"use_tls\".")));
+	}
+}
+
 void
 etcd_validate_options(List *options_list, Oid catalog)
 {
+	const char *endpoints = NULL;
+	bool		use_tls = false;
 	ListCell   *cell;
 
 	foreach(cell, options_list)
@@ -96,15 +176,15 @@ etcd_validate_options(List *options_list, Oid catalog)
 			strcmp(def->defname, "strip_prefix") == 0 ||
 			strcmp(def->defname, "use_remote_estimate") == 0)
 		{
-			(void) defGetBoolean(def);
+			bool		val = defGetBoolean(def);
+
+			if (strcmp(def->defname, "use_tls") == 0)
+				use_tls = val;
 		}
 		else if (strcmp(def->defname, "connect_timeout_ms") == 0 ||
 				 strcmp(def->defname, "request_timeout_ms") == 0)
 		{
-			char	   *val = defGetString(def);
-			long		n = strtol(val, NULL, 10);
-
-			if (n <= 0)
+			if (!is_valid_int(defGetString(def), 1))
 				ereport(ERROR,
 						(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
 						 errmsg("option \"%s\" must be a positive integer (milliseconds)",
@@ -113,58 +193,41 @@ etcd_validate_options(List *options_list, Oid catalog)
 		else if (strcmp(def->defname, "max_retries") == 0 ||
 				 strcmp(def->defname, "retry_backoff_ms") == 0)
 		{
-			char	   *val = defGetString(def);
-			long		n = strtol(val, NULL, 10);
-
-			if (n < 0)
+			if (!is_valid_int(defGetString(def), 0))
 				ereport(ERROR,
 						(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
-						 errmsg("option \"%s\" must not be negative",
+						 errmsg("option \"%s\" must be a non-negative integer",
 								def->defname)));
 		}
 		else if (strcmp(def->defname, "endpoints") == 0)
 		{
-			char	   *val = defGetString(def);
-
-			if (val == NULL || val[0] == '\0')
+			endpoints = defGetString(def);
+			if (split_endpoints(endpoints, false) == NIL)
 				ereport(ERROR,
 						(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
 						 errmsg("option \"endpoints\" must not be empty")));
 		}
-	}
-}
-
-/* Split "a,b , c" into a List of palloc'd trimmed strings. */
-static List *
-split_endpoints(const char *raw)
-{
-	List	   *result = NIL;
-	char	   *copy = pstrdup(raw);
-	char	   *tok;
-	char	   *saveptr = NULL;
-
-	for (tok = strtok_r(copy, ",", &saveptr); tok != NULL;
-		 tok = strtok_r(NULL, ",", &saveptr))
-	{
-		/* trim leading/trailing spaces */
-		while (*tok == ' ' || *tok == '\t')
-			tok++;
+		else if (strcmp(def->defname, "cafile") == 0 ||
+				 strcmp(def->defname, "certfile") == 0 ||
+				 strcmp(def->defname, "keyfile") == 0)
 		{
-			int			len = (int) strlen(tok);
-
-			while (len > 0 && (tok[len - 1] == ' ' || tok[len - 1] == '\t'))
-				tok[--len] = '\0';
+			/*
+			 * These files are read as the operating system user of the server,
+			 * so apply the same rule as file_fdw does for its file name.
+			 */
+			if (!has_privs_of_role(GetUserId(), ROLE_PG_READ_SERVER_FILES))
+				ereport(ERROR,
+						(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+						 errmsg("permission denied to set the \"%s\" option of an etcd_fdw server",
+								def->defname),
+						 errdetail("Only roles with privileges of the \"%s\" role may set this option.",
+								   "pg_read_server_files")));
 		}
-		if (*tok == '\0')
-			continue;
-
-		/* If it has no scheme, assume http:// */
-		if (strstr(tok, "://") == NULL)
-			result = lappend(result, psprintf("http://%s", tok));
-		else
-			result = lappend(result, pstrdup(tok));
 	}
-	return result;
+
+	/* the wrapper's options can matter too; fill_conn_options checks again */
+	if (use_tls && endpoints)
+		check_tls_endpoints(split_endpoints(endpoints, true));
 }
 
 /*
@@ -254,9 +317,11 @@ fill_conn_options(EtcdFdwOptions *opts, ForeignServer *server, Oid userid)
 
 	/* endpoints */
 	opts->endpoints = split_endpoints(raw_endpoints ? raw_endpoints
-									  : ETCD_DEFAULT_ENDPOINT);
+									  : ETCD_DEFAULT_ENDPOINT, opts->use_tls);
 	if (opts->endpoints == NIL)
-		opts->endpoints = list_make1(pstrdup(ETCD_DEFAULT_ENDPOINT));
+		opts->endpoints = split_endpoints(ETCD_DEFAULT_ENDPOINT, opts->use_tls);
+	if (opts->use_tls)
+		check_tls_endpoints(opts->endpoints);
 
 	return server_prefix;
 }

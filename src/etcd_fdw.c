@@ -12,6 +12,7 @@
  */
 #include "postgres.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 
@@ -19,17 +20,22 @@
 #include "access/reloptions.h"
 #include "access/stratnum.h"
 #include "access/table.h"
+#include "catalog/pg_operator.h"
+#include "catalog/pg_opfamily.h"
 #include "catalog/pg_type.h"
 #include "executor/executor.h"
 #include "fmgr.h"
 #include "foreign/fdwapi.h"
 #include "foreign/foreign.h"
 #include "lib/stringinfo.h"
+#include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
+#include "nodes/nodeFuncs.h"
 #include "optimizer/appendinfo.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/pathnode.h"
+#include "optimizer/paths.h"
 #include "optimizer/planmain.h"
 #include "optimizer/restrictinfo.h"
 #include "utils/builtins.h"
@@ -59,9 +65,7 @@ typedef struct EtcdScanState
 	EtcdScanSpec *spec;
 
 	/* column mapping, indexed by (attnum - 1) */
-	EtcdColKind *colkind;
-	Oid		   *coltype;
-	int			ncols;
+	EtcdColKind *colkind;		/* ETCD_COL_NONE also for unused columns */
 
 	/* materialised result */
 	EtcdKV	   *kvs;
@@ -103,6 +107,167 @@ spec_to_request(EtcdScanSpec *spec, EtcdRangeRequest *req, bool count_only)
 	req->sort_target = ETCD_TARGET_KEY;
 }
 
+/* full etcd key from a user-facing key value */
+static char *
+full_key(EtcdFdwOptions *opts, const char *userkey, int userlen, int *outlen)
+{
+	int			prefix_len = opts->strip_prefix ? (int) strlen(opts->prefix) : 0;
+	char	   *r = palloc(prefix_len + userlen + 1);
+
+	memcpy(r, opts->prefix, prefix_len);
+	memcpy(r + prefix_len, userkey, userlen);
+	*outlen = prefix_len + userlen;
+	r[*outlen] = '\0';
+	return r;
+}
+
+/* Does a full etcd key belong to the table? */
+static bool
+key_in_table(EtcdFdwOptions *opts, const char *key, int keylen)
+{
+	int			prefix_len = (int) strlen(opts->prefix);
+
+	return keylen >= prefix_len && memcmp(key, opts->prefix, prefix_len) == 0;
+}
+
+/*
+ * Resolve the role of each column from its name, and make sure that its type is
+ * one whose datums we can build and read.  Returns an array indexed by
+ * (attnum - 1).
+ */
+static EtcdColKind *
+build_colmap(Relation rel)
+{
+	TupleDesc	td = RelationGetDescr(rel);
+	EtcdColKind *kinds = palloc0(sizeof(EtcdColKind) * td->natts);
+	int			i;
+
+	for (i = 0; i < td->natts; i++)
+	{
+		Form_pg_attribute attr = TupleDescAttr(td, i);
+		const char *name = NameStr(attr->attname);
+		const char *expected;
+		Oid			typid;
+		bool		ok;
+
+		if (attr->attisdropped)
+			continue;
+
+		if (strcmp(name, "key") == 0)
+			kinds[i] = ETCD_COL_KEY;
+		else if (strcmp(name, "value") == 0)
+			kinds[i] = ETCD_COL_VALUE;
+		else if (strcmp(name, "create_revision") == 0)
+			kinds[i] = ETCD_COL_CREATE_REVISION;
+		else if (strcmp(name, "mod_revision") == 0)
+			kinds[i] = ETCD_COL_MOD_REVISION;
+		else if (strcmp(name, "version") == 0)
+			kinds[i] = ETCD_COL_VERSION;
+		else if (strcmp(name, "lease") == 0)
+			kinds[i] = ETCD_COL_LEASE;
+		else
+			continue;
+
+		typid = getBaseType(attr->atttypid);
+		if (kinds[i] == ETCD_COL_KEY || kinds[i] == ETCD_COL_VALUE)
+		{
+			expected = "text, varchar or bytea";
+			ok = typid == TEXTOID || typid == VARCHAROID || typid == BYTEAOID ||
+				(typid == BPCHAROID && kinds[i] == ETCD_COL_VALUE);
+		}
+		else
+		{
+			expected = "bigint";
+			ok = typid == INT8OID;
+		}
+		if (!ok)
+			ereport(ERROR,
+					(errcode(ERRCODE_FDW_INVALID_DATA_TYPE),
+					 errmsg("etcd_fdw: column \"%s\" of foreign table \"%s\" has unsupported type %s",
+							name, RelationGetRelationName(rel),
+							format_type_be(attr->atttypid)),
+					 errhint("Declare the column as %s.", expected)));
+	}
+	return kinds;
+}
+
+/*
+ * Convert bytes from etcd to a text or bytea datum.  etcd stores arbitrary
+ * bytes, so what goes into a text column must be checked against the database
+ * encoding.  If it is not valid, raise an error, or return NULL if "lenient".
+ */
+static Datum
+bytes_to_datum(Form_pg_attribute attr, const char *data, int len,
+			   bool lenient, bool *isnull)
+{
+	*isnull = false;
+	if (getBaseType(attr->atttypid) != BYTEAOID &&
+		!pg_verifymbstr(data, len, true))
+	{
+		if (!lenient)
+			ereport(ERROR,
+					(errcode(ERRCODE_CHARACTER_NOT_IN_REPERTOIRE),
+					 errmsg("etcd_fdw: data for column \"%s\" is not valid in encoding \"%s\"",
+							NameStr(attr->attname), GetDatabaseEncodingName()),
+					 errhint("Declare the column as bytea to read binary data.")));
+		*isnull = true;
+		return (Datum) 0;
+	}
+	/* text and bytea have the same representation */
+	return PointerGetDatum(cstring_to_text_with_len(data, len));
+}
+
+/* Form the column values of one etcd key/value pair. */
+static void
+kv_to_values(EtcdFdwOptions *opts, TupleDesc td, const EtcdColKind *kinds,
+			 const EtcdKV *kv, bool lenient, Datum *values, bool *nulls)
+{
+	int			i;
+
+	for (i = 0; i < td->natts; i++)
+	{
+		Form_pg_attribute attr = TupleDescAttr(td, i);
+
+		values[i] = (Datum) 0;
+		nulls[i] = false;
+
+		switch (kinds[i])
+		{
+			case ETCD_COL_KEY:
+				{
+					int			off = 0;
+
+					if (opts->strip_prefix &&
+						key_in_table(opts, kv->key, kv->key_len))
+						off = (int) strlen(opts->prefix);
+					values[i] = bytes_to_datum(attr, kv->key + off,
+											   kv->key_len - off,
+											   lenient, &nulls[i]);
+					break;
+				}
+			case ETCD_COL_VALUE:
+				values[i] = bytes_to_datum(attr, kv->value, kv->value_len,
+										   lenient, &nulls[i]);
+				break;
+			case ETCD_COL_CREATE_REVISION:
+				values[i] = Int64GetDatum(kv->create_revision);
+				break;
+			case ETCD_COL_MOD_REVISION:
+				values[i] = Int64GetDatum(kv->mod_revision);
+				break;
+			case ETCD_COL_VERSION:
+				values[i] = Int64GetDatum(kv->version);
+				break;
+			case ETCD_COL_LEASE:
+				values[i] = Int64GetDatum(kv->lease);
+				break;
+			case ETCD_COL_NONE:
+				nulls[i] = true;
+				break;
+		}
+	}
+}
+
 /* ----- planner callbacks ----- */
 
 static void
@@ -110,14 +275,20 @@ etcdGetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
 					  Oid foreigntableid)
 {
 	EtcdRelInfo *ri = palloc0(sizeof(EtcdRelInfo));
+	Oid			userid = ETCD_REL_CHECKASUSER(root, baserel);
 
-	ri->opts = etcd_get_options(foreigntableid, GetUserId());
+	ri->opts = etcd_get_options(foreigntableid,
+								OidIsValid(userid) ? userid : GetUserId());
 	etcd_deparse_analyze(root, baserel, foreigntableid, ri);
 	baserel->fdw_private = ri;
 
-	if (ri->spec->empty)
+	if (ri->spec->empty || ri->spec->single_key)
 	{
 		baserel->rows = 1;
+	}
+	else if (ri->spec->nkeys > 0)
+	{
+		baserel->rows = ri->spec->nkeys;
 	}
 	else if (ri->opts->use_remote_estimate)
 	{
@@ -131,9 +302,30 @@ etcdGetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
 	}
 	else
 	{
-		baserel->rows = ri->spec->single_key ? 1 : 1000;
+		baserel->rows = 1000;
 	}
 	baserel->tuples = baserel->rows;
+}
+
+static Node *
+strip_relabel(Node *node)
+{
+	while (node && IsA(node, RelabelType))
+		node = (Node *) ((RelabelType *) node)->arg;
+	return node;
+}
+
+/* Is node the key column (possibly relabeled to another string type)? */
+static bool
+is_key_var(EtcdRelInfo *ri, RelOptInfo *baserel, Node *node)
+{
+	Var		   *var = (Var *) strip_relabel(node);
+
+	return var != NULL && IsA(var, Var) &&
+		ri->key_attno != 0 &&
+		var->varno == baserel->relid &&
+		var->varattno == ri->key_attno &&
+		var->varlevelsup == 0;
 }
 
 /*
@@ -158,19 +350,17 @@ get_usable_pathkeys(PlannerInfo *root, RelOptInfo *baserel, EtcdRelInfo *ri,
 
 	if (!etcd_collation_is_byteordered(ec->ec_collation))
 		return NIL;
+	/* not bpchar, say, which has its own idea of trailing blanks */
+	if (pk->pk_opfamily != TEXT_BTREE_FAM_OID &&
+		pk->pk_opfamily != TEXT_PATTERN_BTREE_FAM_OID)
+		return NIL;
 
 	foreach(lc, ec->ec_members)
 	{
 		EquivalenceMember *em = (EquivalenceMember *) lfirst(lc);
-		Expr	   *expr = em->em_expr;
-		Var		   *var;
 
-		while (expr && IsA(expr, RelabelType))
-			expr = ((RelabelType *) expr)->arg;
-		if (expr == NULL || !IsA(expr, Var))
-			continue;
-		var = (Var *) expr;
-		if (var->varno == baserel->relid && var->varattno == ri->key_attno)
+		if (bms_equal(em->em_relids, baserel->relids) &&
+			is_key_var(ri, baserel, (Node *) em->em_expr))
 		{
 			*sort_order = ETCD_PATHKEY_IS_DESC(pk)
 				? ETCD_SORT_DESCEND : ETCD_SORT_ASCEND;
@@ -189,53 +379,69 @@ static Expr *
 key_eq_outer_expr(PlannerInfo *root, EtcdRelInfo *ri, RelOptInfo *baserel,
 				  RestrictInfo *rinfo)
 {
-	OpExpr	   *op;
-	char	   *opn;
+	OpExpr	   *op = (OpExpr *) rinfo->clause;
 	Node	   *l,
 			   *r,
-			   *ls,
-			   *rs,
-			   *other = NULL;
-	Var		   *kv = NULL;
+			   *other;
 
-	if (ri->key_attno == 0)
+	if (!IsA(op, OpExpr) || list_length(op->args) != 2)
 		return NULL;
-	if (!IsA(rinfo->clause, OpExpr))
+
+	/*
+	 * Only plain text (or bytea) equality compares the bytes of two varlenas.
+	 * Other operators named "=" that accept the key do not: text = name takes a
+	 * fixed-length argument, and bpchar = bpchar ignores trailing blanks.
+	 */
+	if (op->opno != TextEqualOperator && op->opno != ByteaEqualOperator)
 		return NULL;
-	op = (OpExpr *) rinfo->clause;
-	if (list_length(op->args) != 2)
-		return NULL;
-	opn = get_opname(op->opno);
-	if (opn == NULL || strcmp(opn, "=") != 0)
-		return NULL;
-	if (!etcd_collation_is_det_eq(ri->key_collation))
+	if (!etcd_collation_is_det_eq(op->inputcollid))
 		return NULL;
 
 	l = (Node *) linitial(op->args);
 	r = (Node *) lsecond(op->args);
-	ls = IsA(l, RelabelType) ? (Node *) ((RelabelType *) l)->arg : l;
-	rs = IsA(r, RelabelType) ? (Node *) ((RelabelType *) r)->arg : r;
-
-	if (IsA(ls, Var) && ((Var *) ls)->varno == baserel->relid &&
-		((Var *) ls)->varattno == ri->key_attno)
-	{
-		kv = (Var *) ls;
+	if (is_key_var(ri, baserel, l))
 		other = r;
-	}
-	else if (IsA(rs, Var) && ((Var *) rs)->varno == baserel->relid &&
-			 ((Var *) rs)->varattno == ri->key_attno)
-	{
-		kv = (Var *) rs;
+	else if (is_key_var(ri, baserel, r))
 		other = l;
-	}
-	if (kv == NULL)
+	else
 		return NULL;
 
 	/* the other side must not reference our own relation */
 	if (bms_is_member(baserel->relid, pull_varnos(root, other)))
 		return NULL;
+	if (contain_volatile_functions(other))
+		return NULL;
 
 	return (Expr *) other;
+}
+
+/* callback for generate_implied_equalities_for_column() */
+static bool
+ec_member_matches_key(PlannerInfo *root, RelOptInfo *rel,
+					  EquivalenceClass *ec, EquivalenceMember *em, void *arg)
+{
+	return is_key_var((EtcdRelInfo *) arg, rel, (Node *) em->em_expr);
+}
+
+/*
+ * Can etcd apply the query's LIMIT for this scan?  Only if every row we return
+ * is certain to count towards it: the table is the only relation of the query
+ * (a join may drop rows), nothing is filtered locally, and the rows arrive in
+ * the requested order, if any.
+ */
+static bool
+limit_is_pushable(PlannerInfo *root, EtcdRelInfo *ri, List *usable_pathkeys)
+{
+	/* limit_tuples is -1 if there is no usable limit, or grouping etc. */
+	if (root->limit_tuples <= 0 || root->limit_tuples > INT_MAX)
+		return false;
+	if (root->parse->limitOption == LIMIT_OPTION_WITH_TIES)
+		return false;
+	if (bms_membership(root->all_baserels) != BMS_SINGLETON)
+		return false;
+	if (ri->local_conds != NIL || ri->spec->empty)
+		return false;
+	return root->query_pathkeys == NIL || usable_pathkeys != NIL;
 }
 
 static void
@@ -245,39 +451,38 @@ etcdGetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,
 	EtcdRelInfo *ri = (EtcdRelInfo *) baserel->fdw_private;
 	Cost		startup_cost = 100.0;
 	Cost		total_cost;
-	List	   *usable_pathkeys;
+	List	   *usable_pathkeys = NIL;
 	EtcdSortOrder sort_order = ETCD_SORT_ASCEND;
+	List	   *join_clauses = NIL;
+	List	   *added = NIL;	/* required_outer sets already considered */
+	ListCell   *lc;
 
 	total_cost = startup_cost + baserel->rows;
 
-	/* LIMIT pushdown: only when nothing is rechecked locally. */
-	if (ri->local_conds == NIL && root->limit_tuples > 0 &&
-		!ri->spec->empty)
-	{
-		/* safe whether or not we push ORDER BY: a non-ordered scan with no
-		 * local filtering may return any N matching rows. */
+	/* multi-key IN scans do not return their rows in sorted order */
+	if (ri->spec->nkeys == 0)
+		usable_pathkeys = get_usable_pathkeys(root, baserel, ri, &sort_order);
+
+	if (limit_is_pushable(root, ri, usable_pathkeys))
 		ri->spec->limit = (int64) ceil(root->limit_tuples);
-	}
 
 	/* plain (unordered) path */
 	add_path(baserel, (Path *)
 			 ETCD_CREATE_FOREIGNSCAN_PATH(root, baserel, NULL, baserel->rows,
 										  startup_cost, total_cost,
-										  NIL, NULL, NULL, NIL));
+										  NIL, baserel->lateral_relids,
+										  NULL, NIL));
 
-	/* ordered path, if ORDER BY key is satisfiable from etcd byte ordering
-	 * (not for multi-key IN scans, which we do not return in sorted order) */
-	if (ri->spec->nkeys == 0)
+	/* ordered path, if ORDER BY key is satisfiable from etcd byte ordering */
+	if (usable_pathkeys != NIL)
 	{
-		usable_pathkeys = get_usable_pathkeys(root, baserel, ri, &sort_order);
-		if (usable_pathkeys != NIL)
-		{
-			ri->spec->sort_order = sort_order;
-			add_path(baserel, (Path *)
-					 ETCD_CREATE_FOREIGNSCAN_PATH(root, baserel, NULL, baserel->rows,
-												  startup_cost, total_cost - 1,
-												  usable_pathkeys, NULL, NULL, NIL));
-		}
+		ri->spec->sort_order = sort_order;
+		add_path(baserel, (Path *)
+				 ETCD_CREATE_FOREIGNSCAN_PATH(root, baserel, NULL, baserel->rows,
+											  startup_cost, total_cost - 1,
+											  usable_pathkeys,
+											  baserel->lateral_relids,
+											  NULL, NIL));
 	}
 
 	/*
@@ -285,91 +490,57 @@ etcdGetForeignPaths(PlannerInfo *root, RelOptInfo *baserel,
 	 * single-key lookup parameterized by the outer relation(s), so a nested
 	 * loop fetches one etcd key per outer row instead of scanning the prefix.
 	 * Such equalities usually live in equivalence classes (mergejoinable "="),
-	 * so we collect candidate outer relid sets from both joininfo and ECs.
+	 * so we collect candidate clauses from both joininfo and ECs.
 	 */
-	if (ri->key_attno != 0)
+	if (ri->key_attno == 0)
+		return;
+
+	foreach(lc, baserel->joininfo)
 	{
-		List	   *cand = NIL; /* list of candidate required_outer Relids */
-		ListCell   *jc;
+		RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc);
 
-		/* explicit (non-EC) join clauses */
-		foreach(jc, baserel->joininfo)
+		if (join_clause_is_movable_to(rinfo, baserel))
+			join_clauses = lappend(join_clauses, rinfo);
+	}
+	if (baserel->has_eclass_joins)
+		join_clauses = list_concat(join_clauses,
+								   generate_implied_equalities_for_column(root,
+																		  baserel,
+																		  ec_member_matches_key,
+																		  ri,
+																		  baserel->lateral_referencers));
+
+	/* add one parameterized path per distinct required_outer set */
+	foreach(lc, join_clauses)
+	{
+		RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc);
+		Relids		req;
+		ListCell   *p;
+		bool		dup = false;
+
+		if (key_eq_outer_expr(root, ri, baserel, rinfo) == NULL)
+			continue;
+		req = bms_union(rinfo->clause_relids, baserel->lateral_relids);
+		req = bms_del_member(req, baserel->relid);
+		if (bms_is_empty(req))
+			continue;
+
+		foreach(p, added)
 		{
-			RestrictInfo *rinfo = lfirst_node(RestrictInfo, jc);
-			Relids		req;
-
-			if (key_eq_outer_expr(root, ri, baserel, rinfo) == NULL)
-				continue;
-			req = bms_difference(rinfo->clause_relids, baserel->relids);
-			if (!bms_is_empty(req))
-				cand = lappend(cand, req);
-		}
-
-		/* EC-derived equalities involving the key column */
-		foreach(jc, root->eq_classes)
-		{
-			EquivalenceClass *ec = (EquivalenceClass *) lfirst(jc);
-			ListCell   *m;
-			bool		has_key = false;
-
-			if (!etcd_collation_is_det_eq(ec->ec_collation))
-				continue;
-			foreach(m, ec->ec_members)
+			if (bms_equal((Relids) lfirst(p), req))
 			{
-				EquivalenceMember *em = (EquivalenceMember *) lfirst(m);
-				Expr	   *e = em->em_expr;
-
-				while (e && IsA(e, RelabelType))
-					e = ((RelabelType *) e)->arg;
-				if (e && IsA(e, Var) &&
-					((Var *) e)->varno == baserel->relid &&
-					((Var *) e)->varattno == ri->key_attno)
-				{
-					has_key = true;
-					break;
-				}
-			}
-			if (!has_key)
-				continue;
-
-			foreach(m, ec->ec_members)
-			{
-				EquivalenceMember *em = (EquivalenceMember *) lfirst(m);
-
-				if (em->em_is_const ||
-					bms_is_empty(em->em_relids) ||
-					bms_overlap(em->em_relids, baserel->relids))
-					continue;
-				cand = lappend(cand, bms_copy(em->em_relids));
+				dup = true;
+				break;
 			}
 		}
+		if (dup)
+			continue;
+		added = lappend(added, req);
 
-		/* add one parameterized path per distinct required_outer set */
-		{
-			List	   *added = NIL;
-
-			foreach(jc, cand)
-			{
-				Relids		req = (Relids) lfirst(jc);
-				ListCell   *p;
-				bool		dup = false;
-
-				foreach(p, added)
-					if (bms_equal((Relids) lfirst(p), req))
-					{
-						dup = true;
-						break;
-					}
-				if (dup)
-					continue;
-				added = lappend(added, req);
-
-				add_path(baserel, (Path *)
-						 ETCD_CREATE_FOREIGNSCAN_PATH(root, baserel, NULL, 1,
-													  startup_cost, startup_cost + 1,
-													  NIL, req, NULL, NIL));
-			}
-		}
+		add_path(baserel, (Path *)
+				 ETCD_CREATE_FOREIGNSCAN_PATH(root, baserel, NULL, 1,
+											  startup_cost, startup_cost + 1,
+											  NIL, req, NULL, NIL));
 	}
 }
 
@@ -381,8 +552,11 @@ etcdGetForeignPlan(PlannerInfo *root, RelOptInfo *baserel,
 	EtcdRelInfo *ri = (EtcdRelInfo *) baserel->fdw_private;
 	Index		scan_relid = baserel->relid;
 	List	   *local_exprs = NIL;
+	List	   *recheck_exprs = NIL;	/* clauses etcd handles, for EvalPlanQual */
 	List	   *fdw_exprs = NIL;
 	List	   *fdw_private;
+	Bitmapset  *attrs_used = NULL;
+	int			attno;
 	ListCell   *lc;
 
 	if (best_path->path.param_info != NULL)
@@ -402,7 +576,10 @@ etcdGetForeignPlan(PlannerInfo *root, RelOptInfo *baserel,
 			oexpr = (param_expr == NULL)
 				? key_eq_outer_expr(root, ri, baserel, rinfo) : NULL;
 			if (oexpr != NULL)
-				param_expr = oexpr;		/* handled via the param lookup */
+			{
+				param_expr = oexpr; /* handled via the param lookup */
+				recheck_exprs = lappend(recheck_exprs, rinfo->clause);
+			}
 			else
 				local_exprs = lappend(local_exprs, rinfo->clause);
 		}
@@ -421,9 +598,27 @@ etcdGetForeignPlan(PlannerInfo *root, RelOptInfo *baserel,
 			RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc);
 
 			if (list_member_ptr(ri->remote_conds, rinfo))
-				continue;
-			local_exprs = lappend(local_exprs, rinfo->clause);
+				recheck_exprs = lappend(recheck_exprs, rinfo->clause);
+			else
+				local_exprs = lappend(local_exprs, rinfo->clause);
 		}
+	}
+
+	/*
+	 * Note which columns are needed, so that a value which cannot be represented
+	 * in its column is no obstacle to a query that does not look at it.
+	 */
+	pull_varattnos((Node *) baserel->reltarget->exprs, scan_relid, &attrs_used);
+	pull_varattnos((Node *) local_exprs, scan_relid, &attrs_used);
+	pull_varattnos((Node *) recheck_exprs, scan_relid, &attrs_used);
+	ri->spec->used_attrs = NIL;
+	attno = -1;
+	while ((attno = bms_next_member(attrs_used, attno)) >= 0)
+	{
+		int			a = attno + FirstLowInvalidHeapAttributeNumber;
+
+		if (a >= 0)				/* 0 is a whole-row reference */
+			ri->spec->used_attrs = lappend_int(ri->spec->used_attrs, a);
 	}
 
 	fdw_private = etcd_serialize_spec(ri->spec);
@@ -434,48 +629,11 @@ etcdGetForeignPlan(PlannerInfo *root, RelOptInfo *baserel,
 							fdw_exprs,
 							fdw_private,
 							NIL,
-							NIL,
+							recheck_exprs,
 							outer_plan);
 }
 
 /* ----- execution callbacks ----- */
-
-static void
-build_colmap(EtcdScanState *st, Relation rel)
-{
-	TupleDesc	td = RelationGetDescr(rel);
-	int			i;
-
-	st->ncols = td->natts;
-	st->colkind = palloc0(sizeof(EtcdColKind) * td->natts);
-	st->coltype = palloc0(sizeof(Oid) * td->natts);
-
-	for (i = 0; i < td->natts; i++)
-	{
-		Form_pg_attribute attr = TupleDescAttr(td, i);
-		const char *name;
-
-		if (attr->attisdropped)
-			continue;
-		name = NameStr(attr->attname);
-		st->coltype[i] = attr->atttypid;
-
-		if (strcmp(name, "key") == 0)
-			st->colkind[i] = ETCD_COL_KEY;
-		else if (strcmp(name, "value") == 0)
-			st->colkind[i] = ETCD_COL_VALUE;
-		else if (strcmp(name, "create_revision") == 0)
-			st->colkind[i] = ETCD_COL_CREATE_REVISION;
-		else if (strcmp(name, "mod_revision") == 0)
-			st->colkind[i] = ETCD_COL_MOD_REVISION;
-		else if (strcmp(name, "version") == 0)
-			st->colkind[i] = ETCD_COL_VERSION;
-		else if (strcmp(name, "lease") == 0)
-			st->colkind[i] = ETCD_COL_LEASE;
-		else
-			st->colkind[i] = ETCD_COL_NONE;
-	}
-}
 
 /* grow st->kvs and append one range result */
 static void
@@ -492,23 +650,6 @@ append_result(EtcdScanState *st, int *cap, EtcdRangeResult *r)
 	}
 	for (i = 0; i < r->count; i++)
 		st->kvs[st->count++] = r->kvs[i];
-}
-
-/* build the full etcd key from a user-facing key value */
-static char *
-scan_full_key(EtcdScanState *st, const char *uk, int ukl, int *outlen)
-{
-	if (st->opts->strip_prefix && st->prefix_len > 0)
-	{
-		char	   *r = palloc(st->prefix_len + ukl);
-
-		memcpy(r, st->opts->prefix, st->prefix_len);
-		memcpy(r + st->prefix_len, uk, ukl);
-		*outlen = st->prefix_len + ukl;
-		return r;
-	}
-	*outlen = ukl;
-	return pnstrdup(uk, ukl);
 }
 
 /* fetch exactly one key and append it */
@@ -573,8 +714,10 @@ execute_scan(EtcdScanState *st)
 			return;				/* NULL never matches a key */
 		MemoryContextSwitchTo(st->fetch_cx);
 		vl = pg_detoast_datum_packed((struct varlena *) DatumGetPointer(d));
-		fk = scan_full_key(st, VARDATA_ANY(vl), VARSIZE_ANY_EXHDR(vl), &fklen);
-		fetch_single(st, &cap, fk, fklen);
+		fk = full_key(st->opts, VARDATA_ANY(vl), VARSIZE_ANY_EXHDR(vl), &fklen);
+		/* a key outside our prefix (or an empty one) is not in the table */
+		if (fklen > 0 && key_in_table(st->opts, fk, fklen))
+			fetch_single(st, &cap, fk, fklen);
 		MemoryContextSwitchTo(old);
 		return;
 	}
@@ -588,17 +731,6 @@ execute_scan(EtcdScanState *st)
 			fetch_single(st, &cap, spec->keys[i], spec->keylens[i]);
 		MemoryContextSwitchTo(old);
 		return;
-	}
-
-	/*
-	 * A whole-keyspace scan has an empty start key, but etcd's Range rejects an
-	 * empty key; its convention is key == range_end == "\0" to mean "all keys".
-	 */
-	if (start_len == 0)
-	{
-		start = palloc(1);
-		start[0] = '\0';
-		start_len = 1;
 	}
 
 	/* single key or range, following etcd "more" for large ascending scans */
@@ -651,13 +783,22 @@ etcdBeginForeignScan(ForeignScanState *node, int eflags)
 	Relation	rel = node->ss.ss_currentRelation;
 	Oid			relid = RelationGetRelid(rel);
 	ForeignScan *fsplan = (ForeignScan *) node->ss.ps.plan;
+	Oid			userid = ETCD_SCAN_CHECKASUSER(fsplan, node->ss.ps.state);
+	int			i;
 
 	st = palloc0(sizeof(EtcdScanState));
-	st->opts = etcd_get_options(relid, GetUserId());
+	st->opts = etcd_get_options(relid,
+								OidIsValid(userid) ? userid : GetUserId());
 	st->conn = etcd_conn_get(st->opts);
 	st->prefix_len = (int) strlen(st->opts->prefix);
 	st->spec = etcd_deserialize_spec(fsplan->fdw_private);
-	build_colmap(st, rel);
+	st->colkind = build_colmap(rel);
+	if (!list_member_int(st->spec->used_attrs, 0))
+	{
+		for (i = 0; i < RelationGetNumberOfAttributes(rel); i++)
+			if (!list_member_int(st->spec->used_attrs, i + 1))
+				st->colkind[i] = ETCD_COL_NONE;
+	}
 	st->fetch_cx = AllocSetContextCreate(CurrentMemoryContext,
 										 "etcd_fdw fetch",
 										 ALLOCSET_DEFAULT_SIZES);
@@ -683,34 +824,11 @@ etcdBeginForeignScan(ForeignScanState *node, int eflags)
 	st->next_index = 0;
 }
 
-static Datum
-make_value_datum(EtcdScanState *st, int col, EtcdKV *kv, bool *isnull)
-{
-	if (kv->value == NULL)
-	{
-		*isnull = true;
-		return (Datum) 0;
-	}
-	*isnull = false;
-
-	if (st->coltype[col] == BYTEAOID)
-	{
-		bytea	   *b = (bytea *) palloc(VARHDRSZ + kv->value_len);
-
-		SET_VARSIZE(b, VARHDRSZ + kv->value_len);
-		memcpy(VARDATA(b), kv->value, kv->value_len);
-		return PointerGetDatum(b);
-	}
-	return PointerGetDatum(cstring_to_text_with_len(kv->value, kv->value_len));
-}
-
 static TupleTableSlot *
 etcdIterateForeignScan(ForeignScanState *node)
 {
 	EtcdScanState *st = (EtcdScanState *) node->fdw_state;
 	TupleTableSlot *slot = node->ss.ss_ScanTupleSlot;
-	EtcdKV	   *kv;
-	int			i;
 
 	/* parameterized scans fetch lazily so each outer tuple re-queries etcd */
 	if (!st->fetched)
@@ -725,56 +843,9 @@ etcdIterateForeignScan(ForeignScanState *node)
 	if (st->next_index >= st->count)
 		return slot;
 
-	kv = &st->kvs[st->next_index++];
-
-	for (i = 0; i < st->ncols; i++)
-	{
-		Datum		d = (Datum) 0;
-		bool		isnull = true;
-
-		switch (st->colkind[i])
-		{
-			case ETCD_COL_KEY:
-				{
-					int			off = 0;
-					int			len = kv->key_len;
-
-					if (st->opts->strip_prefix && len >= st->prefix_len)
-					{
-						off = st->prefix_len;
-						len -= st->prefix_len;
-					}
-					d = PointerGetDatum(cstring_to_text_with_len(kv->key + off, len));
-					isnull = false;
-					break;
-				}
-			case ETCD_COL_VALUE:
-				d = make_value_datum(st, i, kv, &isnull);
-				break;
-			case ETCD_COL_CREATE_REVISION:
-				d = Int64GetDatum(kv->create_revision);
-				isnull = false;
-				break;
-			case ETCD_COL_MOD_REVISION:
-				d = Int64GetDatum(kv->mod_revision);
-				isnull = false;
-				break;
-			case ETCD_COL_VERSION:
-				d = Int64GetDatum(kv->version);
-				isnull = false;
-				break;
-			case ETCD_COL_LEASE:
-				d = Int64GetDatum(kv->lease);
-				isnull = false;
-				break;
-			case ETCD_COL_NONE:
-			default:
-				isnull = true;
-				break;
-		}
-		slot->tts_values[i] = d;
-		slot->tts_isnull[i] = isnull;
-	}
+	kv_to_values(st->opts, slot->tts_tupleDescriptor, st->colkind,
+				 &st->kvs[st->next_index++], false,
+				 slot->tts_values, slot->tts_isnull);
 
 	ExecStoreVirtualTuple(slot);
 	return slot;
@@ -845,12 +916,12 @@ typedef struct EtcdModifyState
 {
 	EtcdFdwOptions *opts;
 	EtcdConn   *conn;
-	int			prefix_len;
 
 	AttrNumber	key_attno;		/* relation attnums (1-based), 0 if absent */
 	AttrNumber	value_attno;
 	AttrNumber	lease_attno;
-	Oid			value_type;
+
+	bool		do_nothing;		/* INSERT ... ON CONFLICT DO NOTHING */
 
 	AttrNumber	junk_key;		/* planSlot junk attnos for row identity */
 	AttrNumber	junk_modrev;
@@ -908,23 +979,6 @@ attr_bytes(TupleTableSlot *slot, AttrNumber attno, int *len, bool *isnull)
 	return r;
 }
 
-/* full etcd key from a user-facing key value */
-static char *
-full_key(EtcdModifyState *st, const char *userkey, int userlen, int *outlen)
-{
-	if (st->opts->strip_prefix && st->prefix_len > 0)
-	{
-		char	   *r = palloc(st->prefix_len + userlen);
-
-		memcpy(r, st->opts->prefix, st->prefix_len);
-		memcpy(r + st->prefix_len, userkey, userlen);
-		*outlen = st->prefix_len + userlen;
-		return r;
-	}
-	*outlen = userlen;
-	return pnstrdup(userkey, userlen);
-}
-
 static void
 etcdAddForeignUpdateTargets(PlannerInfo *root, Index rtindex,
 							RangeTblEntry *target_rte, Relation target_relation)
@@ -962,41 +1016,58 @@ etcdPlanForeignModify(PlannerInfo *root, ModifyTable *plan,
 	return NIL;
 }
 
+/* Set up the state shared by all modification paths. */
+static EtcdModifyState *
+create_modify_state(ModifyTableState *mtstate, ResultRelInfo *rinfo)
+{
+	EtcdModifyState *st = palloc0(sizeof(EtcdModifyState));
+	Relation	rel = rinfo->ri_RelationDesc;
+	ModifyTable *plan = (ModifyTable *) mtstate->ps.plan;
+
+	/* there is no plan in COPY FROM */
+	if (plan != NULL && plan->onConflictAction != ONCONFLICT_NONE)
+	{
+		if (plan->onConflictAction != ONCONFLICT_NOTHING)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("etcd_fdw: only ON CONFLICT DO NOTHING is supported")));
+		st->do_nothing = true;
+	}
+
+	(void) build_colmap(rel);	/* check the column types */
+	st->opts = etcd_get_options(RelationGetRelid(rel),
+								ETCD_RESULTREL_USERID(rinfo, mtstate->ps.state));
+	st->conn = etcd_conn_get(st->opts);
+	st->key_attno = find_attr(rel, "key", NULL);
+	st->value_attno = find_attr(rel, "value", NULL);
+	st->lease_attno = find_attr(rel, "lease", NULL);
+	st->junk_key = InvalidAttrNumber;
+	st->junk_modrev = InvalidAttrNumber;
+	st->temp_cx = AllocSetContextCreate(CurrentMemoryContext,
+										"etcd_fdw modify",
+										ALLOCSET_SMALL_SIZES);
+	return st;
+}
+
 static void
 etcdBeginForeignModify(ModifyTableState *mtstate, ResultRelInfo *rinfo,
 					   List *fdw_private, int subplan_index, int eflags)
 {
-	EtcdModifyState *st = palloc0(sizeof(EtcdModifyState));
-	Relation	rel = rinfo->ri_RelationDesc;
+	EtcdModifyState *st = create_modify_state(mtstate, rinfo);
 	Plan	   *subplan = outerPlanState(mtstate)->plan;
-
-	st->opts = etcd_get_options(RelationGetRelid(rel), GetUserId());
-	st->conn = etcd_conn_get(st->opts);
-	st->prefix_len = (int) strlen(st->opts->prefix);
-
-	st->key_attno = find_attr(rel, "key", NULL);
-	st->value_attno = find_attr(rel, "value", &st->value_type);
-	st->lease_attno = find_attr(rel, "lease", NULL);
 
 	st->junk_key = ExecFindJunkAttributeInTlist(subplan->targetlist, "etcd_key");
 	st->junk_modrev = ExecFindJunkAttributeInTlist(subplan->targetlist, "etcd_modrev");
 
-	st->temp_cx = AllocSetContextCreate(CurrentMemoryContext,
-										"etcd_fdw modify",
-										ALLOCSET_SMALL_SIZES);
-
 	rinfo->ri_FdwState = st;
-
-	if (eflags & EXEC_FLAG_EXPLAIN_ONLY)
-		return;
 }
 
-/* read key/value/lease from a (new) tuple slot */
+/*
+ * Fill in a PUT operation from a (new) tuple slot.  etcd has no NULL: a NULL
+ * value is stored as an empty one.
+ */
 static void
-read_new_tuple(EtcdModifyState *st, TupleTableSlot *slot,
-			   char **fkey, int *fkeylen,
-			   char **value, int *vallen, bool *value_isnull,
-			   int64 *lease)
+read_new_tuple(EtcdModifyState *st, TupleTableSlot *slot, EtcdOp *op)
 {
 	bool		isnull;
 	char	   *ukey;
@@ -1013,21 +1084,32 @@ read_new_tuple(EtcdModifyState *st, TupleTableSlot *slot,
 		ereport(ERROR,
 				(errcode(ERRCODE_NOT_NULL_VIOLATION),
 				 errmsg("etcd_fdw: \"key\" must not be NULL")));
-	*fkey = full_key(st, ukey, ukeylen, fkeylen);
 
-	*value = NULL;
-	*vallen = 0;
-	*value_isnull = true;
+	MemSet(op, 0, sizeof(EtcdOp));
+	op->type = ETCD_OP_PUT;
+	op->key = full_key(st->opts, ukey, ukeylen, &op->key_len);
+	if (!key_in_table(st->opts, op->key, op->key_len))
+		ereport(ERROR,
+				(errcode(ERRCODE_CHECK_VIOLATION),
+				 errmsg("etcd_fdw: new key is outside the key prefix of the foreign table"),
+				 errdetail("The key must start with \"%s\".", st->opts->prefix)));
+
+	op->value = "";
 	if (st->value_attno != 0)
-		*value = attr_bytes(slot, st->value_attno, vallen, value_isnull);
+	{
+		char	   *value = attr_bytes(slot, st->value_attno, &op->value_len,
+									   &isnull);
 
-	*lease = 0;
+		if (!isnull)
+			op->value = value;
+	}
+
 	if (st->lease_attno != 0)
 	{
 		Datum		d = slot_getattr(slot, st->lease_attno, &isnull);
 
 		if (!isnull)
-			*lease = DatumGetInt64(d);
+			op->lease = DatumGetInt64(d);
 	}
 }
 
@@ -1036,34 +1118,59 @@ etcdExecForeignInsert(EState *estate, ResultRelInfo *rinfo,
 					  TupleTableSlot *slot, TupleTableSlot *planSlot)
 {
 	EtcdModifyState *st = (EtcdModifyState *) rinfo->ri_FdwState;
-	char	   *fkey;
-	int			fkeylen;
-	char	   *value;
-	int			vallen;
-	bool		value_isnull;
-	int64		lease;
+	EtcdOp		op;
+	bool		inserted = true;
 	MemoryContext old;
 
 	MemoryContextReset(st->temp_cx);
 	old = MemoryContextSwitchTo(st->temp_cx);
 
-	read_new_tuple(st, slot, &fkey, &fkeylen, &value, &vallen,
-				   &value_isnull, &lease);
+	read_new_tuple(st, slot, &op);
+	if (st->do_nothing)
+	{
+		EtcdCompare cmp;
 
-	etcd_client_put(st->conn, fkey, fkeylen,
-					value_isnull ? "" : value, value_isnull ? 0 : vallen,
-					lease);
+		/* put the key only if it does not exist */
+		cmp.key = op.key;
+		cmp.key_len = op.key_len;
+		cmp.mod_revision = 0;
+		inserted = etcd_client_txn(st->conn, &cmp, 1, &op, 1);
+	}
+	else
+		etcd_client_put(st->conn, op.key, op.key_len, op.value, op.value_len,
+						op.lease);
 
 	MemoryContextSwitchTo(old);
-	return slot;
+	return inserted ? slot : NULL;
 }
 
 /* etcd's default --max-txn-ops is 128; stay safely under it. */
 #define ETCD_INSERT_BATCH_SIZE 100
 
+/*
+ * etcd's default --max-request-bytes is 1.5MB, for a whole transaction.  Send a
+ * batch in several transactions if its keys and values exceed this.
+ */
+#define ETCD_INSERT_BATCH_BYTES (1024 * 1024)
+
 static int
 etcdGetForeignModifyBatchSize(ResultRelInfo *rinfo)
 {
+	EtcdModifyState *st = (EtcdModifyState *) rinfo->ri_FdwState;
+	TriggerDesc *trigdesc = rinfo->ri_TrigDesc;
+
+	/*
+	 * The executor does not process RETURNING or WITH CHECK OPTION for batched
+	 * rows, and row triggers could look for rows that are still pending.  ON
+	 * CONFLICT DO NOTHING needs a separate answer for each row.
+	 */
+	if (rinfo->ri_projectReturning != NULL ||
+		rinfo->ri_WithCheckOptions != NIL ||
+		(trigdesc && (trigdesc->trig_insert_before_row ||
+					  trigdesc->trig_insert_after_row)) ||
+		(st && st->do_nothing))
+		return 1;
+
 	return ETCD_INSERT_BATCH_SIZE;
 }
 
@@ -1075,6 +1182,8 @@ etcdExecForeignBatchInsert(EState *estate, ResultRelInfo *rinfo,
 	EtcdModifyState *st = (EtcdModifyState *) rinfo->ri_FdwState;
 	int			n = *numSlots;
 	EtcdOp	   *ops;
+	int			nops = 0;
+	Size		bytes = 0;
 	int			i;
 	MemoryContext old;
 
@@ -1085,25 +1194,38 @@ etcdExecForeignBatchInsert(EState *estate, ResultRelInfo *rinfo,
 
 	for (i = 0; i < n; i++)
 	{
-		char	   *fkey;
-		int			fkeylen;
-		char	   *value;
-		int			vallen;
-		bool		value_isnull;
-		int64		lease;
+		EtcdOp		op;
+		Size		op_bytes;
+		int			j;
 
-		read_new_tuple(st, slots[i], &fkey, &fkeylen, &value, &vallen,
-					   &value_isnull, &lease);
-		ops[i].type = ETCD_OP_PUT;
-		ops[i].key = fkey;
-		ops[i].key_len = fkeylen;
-		ops[i].value = value_isnull ? "" : value;
-		ops[i].value_len = value_isnull ? 0 : vallen;
-		ops[i].lease = lease;
+		read_new_tuple(st, slots[i], &op);
+		op_bytes = (Size) op.key_len + op.value_len;
+
+		if (nops > 0 && bytes + op_bytes > ETCD_INSERT_BATCH_BYTES)
+		{
+			etcd_client_txn(st->conn, NULL, 0, ops, nops);
+			nops = 0;
+			bytes = 0;
+		}
+
+		/*
+		 * etcd refuses a transaction that puts the same key twice.  INSERT
+		 * overwrites existing keys, so the last row wins.
+		 */
+		for (j = 0; j < nops; j++)
+			if (ops[j].key_len == op.key_len &&
+				memcmp(ops[j].key, op.key, op.key_len) == 0)
+				break;
+		if (j == nops)
+			nops++;
+		else
+			bytes -= (Size) ops[j].key_len + ops[j].value_len;
+		ops[j] = op;
+		bytes += op_bytes;
 	}
 
-	/* one etcd transaction applies all puts atomically */
-	etcd_client_txn(st->conn, NULL, 0, ops, n);
+	/* one etcd transaction applies all (remaining) puts atomically */
+	etcd_client_txn(st->conn, NULL, 0, ops, nops);
 
 	MemoryContextSwitchTo(old);
 	return slots;
@@ -1134,7 +1256,7 @@ read_old_identity(EtcdModifyState *st, TupleTableSlot *planSlot,
 	vl = pg_detoast_datum_packed((struct varlena *) DatumGetPointer(d));
 	ukeylen = VARSIZE_ANY_EXHDR(vl);
 	ukey = pnstrdup(VARDATA_ANY(vl), ukeylen);
-	*oldkey = full_key(st, ukey, ukeylen, oldkeylen);
+	*oldkey = full_key(st->opts, ukey, ukeylen, oldkeylen);
 
 	*have_modrev = false;
 	*modrev = 0;
@@ -1167,62 +1289,99 @@ etcdExecForeignUpdate(EState *estate, ResultRelInfo *rinfo,
 	int			oldkeylen;
 	int64		modrev;
 	bool		have_modrev;
-	char	   *newkey;
-	int			newkeylen;
-	char	   *value;
-	int			vallen;
-	bool		value_isnull;
-	int64		lease;
-	bool		key_changed;
+	EtcdCompare cmps[2];
+	int			ncmps = 0;
+	EtcdOp		ops[2];
+	int			nops = 1;
 	MemoryContext old;
 
 	MemoryContextReset(st->temp_cx);
 	old = MemoryContextSwitchTo(st->temp_cx);
 
 	read_old_identity(st, planSlot, &oldkey, &oldkeylen, &modrev, &have_modrev);
-	read_new_tuple(st, slot, &newkey, &newkeylen, &value, &vallen,
-				   &value_isnull, &lease);
+	read_new_tuple(st, slot, &ops[0]);
 
-	key_changed = !(oldkeylen == newkeylen &&
-					memcmp(oldkey, newkey, oldkeylen) == 0);
-
-	if (have_modrev)
+	if (oldkeylen == ops[0].key_len &&
+		memcmp(oldkey, ops[0].key, oldkeylen) == 0)
 	{
-		EtcdCompare cmp;
-		EtcdOp		ops[2];
-		int			nops = 0;
-
-		cmp.key = oldkey;
-		cmp.key_len = oldkeylen;
-		cmp.mod_revision = modrev;
-
-		ops[nops].type = ETCD_OP_PUT;
-		ops[nops].key = newkey;
-		ops[nops].key_len = newkeylen;
-		ops[nops].value = value_isnull ? "" : value;
-		ops[nops].value_len = value_isnull ? 0 : vallen;
-		ops[nops].lease = lease;
-		nops++;
-		if (key_changed)
-		{
-			ops[nops].type = ETCD_OP_DELETE;
-			ops[nops].key = oldkey;
-			ops[nops].key_len = oldkeylen;
-			ops[nops].value = NULL;
-			ops[nops].value_len = 0;
-			ops[nops].lease = 0;
-			nops++;
-		}
-		if (!etcd_client_txn(st->conn, &cmp, 1, ops, nops))
-			concurrent_modify_error();
+		/* a table without a value or lease column must not change them */
+		ops[0].ignore_value = (st->value_attno == 0);
+		ops[0].ignore_lease = (st->lease_attno == 0);
 	}
 	else
 	{
-		etcd_client_put(st->conn, newkey, newkeylen,
-						value_isnull ? "" : value, value_isnull ? 0 : vallen,
-						lease);
-		if (key_changed)
-			etcd_client_delete_range(st->conn, oldkey, oldkeylen, NULL, 0);
+		/* rename: put the new key and delete the old one */
+		if (st->value_attno == 0 || st->lease_attno == 0)
+		{
+			/* carry over what the table does not show */
+			EtcdRangeRequest req;
+			EtcdRangeResult *r;
+
+			MemSet(&req, 0, sizeof(req));
+			req.key = oldkey;
+			req.key_len = oldkeylen;
+			r = etcd_client_range(st->conn, &req);
+			if (r->count == 0)
+			{
+				if (have_modrev)
+					concurrent_modify_error();
+				MemoryContextSwitchTo(old);
+				return NULL;	/* the row is gone */
+			}
+			if (st->value_attno == 0)
+			{
+				ops[0].value = r->kvs[0].value;
+				ops[0].value_len = r->kvs[0].value_len;
+			}
+			if (st->lease_attno == 0)
+				ops[0].lease = r->kvs[0].lease;
+
+			/* make sure that is still current when we write it */
+			if (!have_modrev)
+			{
+				modrev = r->kvs[0].mod_revision;
+				have_modrev = true;
+			}
+		}
+
+		MemSet(&ops[1], 0, sizeof(EtcdOp));
+		ops[1].type = ETCD_OP_DELETE;
+		ops[1].key = oldkey;
+		ops[1].key_len = oldkeylen;
+		nops = 2;
+
+		/* the new key must not exist: do not overwrite another row */
+		cmps[ncmps].key = ops[0].key;
+		cmps[ncmps].key_len = ops[0].key_len;
+		cmps[ncmps].mod_revision = 0;
+		ncmps++;
+	}
+
+	if (have_modrev)
+	{
+		cmps[ncmps].key = oldkey;
+		cmps[ncmps].key_len = oldkeylen;
+		cmps[ncmps].mod_revision = modrev;
+		ncmps++;
+	}
+
+	if (!etcd_client_txn(st->conn, cmps, ncmps, ops, nops))
+	{
+		/* etcd does not tell which comparison failed */
+		if (nops == 2)
+		{
+			EtcdRangeRequest req;
+
+			MemSet(&req, 0, sizeof(req));
+			req.key = ops[0].key;
+			req.key_len = ops[0].key_len;
+			req.keys_only = true;
+			if (etcd_client_range(st->conn, &req)->count > 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_UNIQUE_VIOLATION),
+						 errmsg("etcd_fdw: cannot rename a key to one that already exists")));
+		}
+		concurrent_modify_error();
 	}
 
 	MemoryContextSwitchTo(old);
@@ -1253,12 +1412,10 @@ etcdExecForeignDelete(EState *estate, ResultRelInfo *rinfo,
 		cmp.key = oldkey;
 		cmp.key_len = oldkeylen;
 		cmp.mod_revision = modrev;
+		MemSet(&op, 0, sizeof(op));
 		op.type = ETCD_OP_DELETE;
 		op.key = oldkey;
 		op.key_len = oldkeylen;
-		op.value = NULL;
-		op.value_len = 0;
-		op.lease = 0;
 		if (!etcd_client_txn(st->conn, &cmp, 1, &op, 1))
 			concurrent_modify_error();
 	}
@@ -1291,26 +1448,9 @@ etcdEndForeignModify(EState *estate, ResultRelInfo *rinfo)
 static void
 etcdBeginForeignInsert(ModifyTableState *mtstate, ResultRelInfo *rinfo)
 {
-	EtcdModifyState *st;
-	Relation	rel = rinfo->ri_RelationDesc;
-
 	/* already set up by BeginForeignModify? reuse it */
-	if (rinfo->ri_FdwState != NULL)
-		return;
-
-	st = palloc0(sizeof(EtcdModifyState));
-	st->opts = etcd_get_options(RelationGetRelid(rel), GetUserId());
-	st->conn = etcd_conn_get(st->opts);
-	st->prefix_len = (int) strlen(st->opts->prefix);
-	st->key_attno = find_attr(rel, "key", NULL);
-	st->value_attno = find_attr(rel, "value", &st->value_type);
-	st->lease_attno = find_attr(rel, "lease", NULL);
-	st->junk_key = InvalidAttrNumber;
-	st->junk_modrev = InvalidAttrNumber;
-	st->temp_cx = AllocSetContextCreate(CurrentMemoryContext,
-										"etcd_fdw modify",
-										ALLOCSET_SMALL_SIZES);
-	rinfo->ri_FdwState = st;
+	if (rinfo->ri_FdwState == NULL)
+		rinfo->ri_FdwState = create_modify_state(mtstate, rinfo);
 }
 
 static void
@@ -1380,6 +1520,34 @@ sanitize_ident(const char *seg, int len)
 	return s.data;
 }
 
+/*
+ * Turn a path segment into a table name that is not in "used" yet: different
+ * segments can be the same after sanitising or truncation.
+ */
+static char *
+unique_table_name(const char *seg, List *used)
+{
+	char	   *base = sanitize_ident(seg, (int) strlen(seg));
+	char	   *name = pnstrdup(base, NAMEDATALEN - 1);
+	int			n = 1;
+
+	for (;;)
+	{
+		ListCell   *lc;
+		char		suffix[16];
+
+		foreach(lc, used)
+			if (strcmp((char *) lfirst(lc), name) == 0)
+				break;
+		if (lc == NULL)
+			return name;
+
+		snprintf(suffix, sizeof(suffix), "_%d", ++n);
+		name = psprintf("%.*s%s", (int) (NAMEDATALEN - 1 - strlen(suffix)),
+						base, suffix);
+	}
+}
+
 static List *
 etcdImportForeignSchema(ImportForeignSchemaStmt *stmt, Oid serverOid)
 {
@@ -1388,11 +1556,12 @@ etcdImportForeignSchema(ImportForeignSchemaStmt *stmt, Oid serverOid)
 	EtcdConn   *conn;
 	EtcdRangeRequest req;
 	EtcdRangeResult *r;
-	const char *base_prefix;
-	int			base_len;
+	const char *base_prefix;	/* as given, relative to the server's prefix */
+	int			base_len;		/* length of the full prefix */
 	char	   *range_end;
 	int			range_end_len;
 	List	   *dirs = NIL;		/* discovered child directory segments */
+	List	   *tabnames = NIL;
 	ListCell   *lc;
 	int			i;
 
@@ -1400,16 +1569,17 @@ etcdImportForeignSchema(ImportForeignSchemaStmt *stmt, Oid serverOid)
 	base_prefix = stmt->remote_schema;
 	if (base_prefix == NULL)
 		base_prefix = "";
-	base_len = (int) strlen(base_prefix);
 
+	/* opts->prefix includes the server's prefix, like that of a table */
 	opts = etcd_get_server_options(serverOid, GetUserId(), base_prefix);
+	base_len = (int) strlen(opts->prefix);
 	conn = etcd_conn_get(opts);
 
 	/* list all keys under the prefix (keys only) */
 	MemSet(&req, 0, sizeof(req));
-	req.key = base_prefix;
+	req.key = opts->prefix;
 	req.key_len = base_len;
-	range_end = etcd_prefix_range_end(base_prefix, base_len, &range_end_len);
+	range_end = etcd_prefix_range_end(opts->prefix, base_len, &range_end_len);
 	req.range_end = range_end;
 	req.range_end_len = range_end_len;
 	req.keys_only = true;
@@ -1452,9 +1622,19 @@ etcdImportForeignSchema(ImportForeignSchemaStmt *stmt, Oid serverOid)
 	foreach(lc, dirs)
 	{
 		char	   *seg = (char *) lfirst(lc);
-		char	   *tabname = sanitize_ident(seg, strlen(seg));
+		char	   *tabname;
 		StringInfoData cmd;
 
+		if (!pg_verifymbstr(seg, strlen(seg), true))
+		{
+			ereport(WARNING,
+					(errcode(ERRCODE_CHARACTER_NOT_IN_REPERTOIRE),
+					 errmsg("etcd_fdw: skipping a key prefix that is not valid in encoding \"%s\"",
+							GetDatabaseEncodingName())));
+			continue;
+		}
+		tabname = unique_table_name(seg, tabnames);
+		tabnames = lappend(tabnames, tabname);
 		initStringInfo(&cmd);
 		appendStringInfo(&cmd,
 						 "CREATE FOREIGN TABLE %s (\n"
@@ -1485,6 +1665,7 @@ etcd_acquire_sample_rows(Relation relation, int elevel,
 	EtcdConn   *conn = etcd_conn_get(opts);
 	TupleDesc	td = RelationGetDescr(relation);
 	int			prefix_len = (int) strlen(opts->prefix);
+	EtcdColKind *kinds = build_colmap(relation);
 	EtcdRangeRequest req;
 	EtcdRangeResult *r;
 	int			numrows = 0;
@@ -1508,69 +1689,10 @@ etcd_acquire_sample_rows(Relation relation, int elevel,
 
 	for (i = 0; i < r->count; i++)
 	{
-		EtcdKV	   *kv = &r->kvs[i];
-		int			a;
 		int			pos;
 
-		/* fill the tuple */
-		for (a = 0; a < td->natts; a++)
-		{
-			Form_pg_attribute attr = TupleDescAttr(td, a);
-			const char *nm;
-
-			values[a] = (Datum) 0;
-			nulls[a] = true;
-			if (attr->attisdropped)
-				continue;
-			nm = NameStr(attr->attname);
-			if (strcmp(nm, "key") == 0)
-			{
-				int			off = 0;
-				int			len = kv->key_len;
-
-				if (opts->strip_prefix && len >= prefix_len)
-				{
-					off = prefix_len;
-					len -= prefix_len;
-				}
-				values[a] = PointerGetDatum(cstring_to_text_with_len(kv->key + off, len));
-				nulls[a] = false;
-			}
-			else if (strcmp(nm, "value") == 0 && kv->value)
-			{
-				if (attr->atttypid == BYTEAOID)
-				{
-					bytea	   *b = (bytea *) palloc(VARHDRSZ + kv->value_len);
-
-					SET_VARSIZE(b, VARHDRSZ + kv->value_len);
-					memcpy(VARDATA(b), kv->value, kv->value_len);
-					values[a] = PointerGetDatum(b);
-				}
-				else
-					values[a] = PointerGetDatum(cstring_to_text_with_len(kv->value, kv->value_len));
-				nulls[a] = false;
-			}
-			else if (strcmp(nm, "create_revision") == 0)
-			{
-				values[a] = Int64GetDatum(kv->create_revision);
-				nulls[a] = false;
-			}
-			else if (strcmp(nm, "mod_revision") == 0)
-			{
-				values[a] = Int64GetDatum(kv->mod_revision);
-				nulls[a] = false;
-			}
-			else if (strcmp(nm, "version") == 0)
-			{
-				values[a] = Int64GetDatum(kv->version);
-				nulls[a] = false;
-			}
-			else if (strcmp(nm, "lease") == 0)
-			{
-				values[a] = Int64GetDatum(kv->lease);
-				nulls[a] = false;
-			}
-		}
+		/* one odd value should not make ANALYZE fail */
+		kv_to_values(opts, td, kinds, &r->kvs[i], true, values, nulls);
 
 		/* reservoir sampling */
 		if (numrows < targrows)
