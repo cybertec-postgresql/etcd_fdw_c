@@ -105,6 +105,25 @@ parse_ok(EtcdHttpResponse *resp, const char *op)
 	return root;
 }
 
+/*
+ * Add "key" and, unless NULL, "range_end" to a request.  etcd refuses an empty
+ * key, so a range starting at the beginning of the keyspace is spelled "\0".
+ */
+static void
+add_key_range(cJSON *jreq, const char *key, int key_len,
+			  const char *range_end, int range_end_len)
+{
+	if (range_end != NULL && key_len == 0)
+	{
+		key = "\0";
+		key_len = 1;
+	}
+	cJSON_AddStringToObject(jreq, "key", etcd_b64_encode(key, key_len));
+	if (range_end != NULL)
+		cJSON_AddStringToObject(jreq, "range_end",
+								etcd_b64_encode(range_end, range_end_len));
+}
+
 char *
 etcd_client_version(EtcdConn *conn)
 {
@@ -113,7 +132,7 @@ etcd_client_version(EtcdConn *conn)
 	const char *ver;
 	char	   *result;
 
-	resp = etcd_conn_post(conn, "/v3/maintenance/status", "{}");
+	resp = etcd_conn_post(conn, "/v3/maintenance/status", "{}", true);
 	root = parse_ok(&resp, "status");
 
 	ver = etcd_json_get_string(root, "version");
@@ -136,10 +155,7 @@ etcd_client_range(EtcdConn *conn, const EtcdRangeRequest *req)
 	char	   *body;
 	cJSON	   *jreq = cJSON_CreateObject();
 
-	cJSON_AddStringToObject(jreq, "key", etcd_b64_encode(req->key, req->key_len));
-	if (req->range_end != NULL)
-		cJSON_AddStringToObject(jreq, "range_end",
-								etcd_b64_encode(req->range_end, req->range_end_len));
+	add_key_range(jreq, req->key, req->key_len, req->range_end, req->range_end_len);
 	if (req->limit > 0)
 		cJSON_AddStringToObject(jreq, "limit", psprintf(INT64_FORMAT, req->limit));
 	if (req->keys_only)
@@ -155,7 +171,7 @@ etcd_client_range(EtcdConn *conn, const EtcdRangeRequest *req)
 	body = cJSON_PrintUnformatted(jreq);
 	cJSON_Delete(jreq);
 
-	resp = etcd_conn_post(conn, "/v3/kv/range", body);
+	resp = etcd_conn_post(conn, "/v3/kv/range", body, true);
 	pfree(body);
 
 	root = parse_ok(&resp, "range");
@@ -191,6 +207,9 @@ etcd_client_range(EtcdConn *conn, const EtcdRangeRequest *req)
 				kv->key_len = 0;
 			}
 			kv->value = etcd_json_get_b64(item, "value", &kv->value_len);
+			/* the gateway omits empty fields: no "value" is an empty value */
+			if (kv->value == NULL && !req->keys_only)
+				kv->value = pstrdup("");
 			kv->create_revision = etcd_json_get_int64(item, "create_revision", 0);
 			kv->mod_revision = etcd_json_get_int64(item, "mod_revision", 0);
 			kv->version = etcd_json_get_int64(item, "version", 0);
@@ -240,9 +259,14 @@ etcd_client_txn(EtcdConn *conn, const EtcdCompare *cmps, int ncmp,
 
 			cJSON_AddStringToObject(p, "key",
 									etcd_b64_encode(ops[i].key, ops[i].key_len));
-			cJSON_AddStringToObject(p, "value",
-									etcd_b64_encode(ops[i].value, ops[i].value_len));
-			if (ops[i].lease != 0)
+			if (ops[i].ignore_value)
+				cJSON_AddBoolToObject(p, "ignore_value", true);
+			else
+				cJSON_AddStringToObject(p, "value",
+										etcd_b64_encode(ops[i].value, ops[i].value_len));
+			if (ops[i].ignore_lease)
+				cJSON_AddBoolToObject(p, "ignore_lease", true);
+			else if (ops[i].lease != 0)
 				cJSON_AddStringToObject(p, "lease",
 										psprintf(INT64_FORMAT, ops[i].lease));
 			cJSON_AddItemToObject(o, "request_put", p);
@@ -261,7 +285,11 @@ etcd_client_txn(EtcdConn *conn, const EtcdCompare *cmps, int ncmp,
 	body = cJSON_PrintUnformatted(jreq);
 	cJSON_Delete(jreq);
 
-	resp = etcd_conn_post(conn, "/v3/kv/txn", body);
+	/*
+	 * Repeating a guarded transaction whose reply was lost would fail its own
+	 * compare and report a conflict for a write that was in fact applied.
+	 */
+	resp = etcd_conn_post(conn, "/v3/kv/txn", body, ncmp == 0);
 	pfree(body);
 
 	root = parse_ok(&resp, "txn");
@@ -285,7 +313,8 @@ etcd_client_lease_grant(EtcdConn *conn, int64 ttl_seconds)
 	body = cJSON_PrintUnformatted(jreq);
 	cJSON_Delete(jreq);
 
-	resp = etcd_conn_post(conn, "/v3/lease/grant", body);
+	/* a repeated grant would leave an orphaned lease behind */
+	resp = etcd_conn_post(conn, "/v3/lease/grant", body, false);
 	pfree(body);
 
 	root = parse_ok(&resp, "lease grant");
@@ -306,7 +335,8 @@ etcd_client_lease_revoke(EtcdConn *conn, int64 lease_id)
 	body = cJSON_PrintUnformatted(jreq);
 	cJSON_Delete(jreq);
 
-	resp = etcd_conn_post(conn, "/v3/lease/revoke", body);
+	/* a repeated revoke fails, although the lease is gone as requested */
+	resp = etcd_conn_post(conn, "/v3/lease/revoke", body, false);
 	pfree(body);
 
 	root = parse_ok(&resp, "lease revoke");
@@ -329,12 +359,23 @@ etcd_client_lease_keepalive(EtcdConn *conn, int64 lease_id)
 	body = cJSON_PrintUnformatted(jreq);
 	cJSON_Delete(jreq);
 
-	resp = etcd_conn_post(conn, "/v3/lease/keepalive", body);
+	resp = etcd_conn_post(conn, "/v3/lease/keepalive", body, true);
 	pfree(body);
 
 	root = parse_ok(&resp, "lease keepalive");
 	/* keepalive is a streaming RPC; the gateway wraps it in a "result" object */
 	result = cJSON_GetObjectItemCaseSensitive(root, "result");
+	obj = cJSON_GetObjectItemCaseSensitive(root, "error");
+	if (result == NULL && obj != NULL)
+	{
+		/* a stream reports failures in the body of an HTTP 200 response */
+		const char *msg = etcd_json_get_string(obj, "message");
+
+		ereport(ERROR,
+				(errcode(ERRCODE_FDW_ERROR),
+				 errmsg("etcd_fdw: lease keepalive failed"),
+				 msg ? errdetail("%s", msg) : 0));
+	}
 	obj = result ? result : root;
 	ttl = etcd_json_get_int64(obj, "TTL", -1);
 	cJSON_Delete(root);
@@ -354,7 +395,7 @@ etcd_client_lease_ttl(EtcdConn *conn, int64 lease_id)
 	body = cJSON_PrintUnformatted(jreq);
 	cJSON_Delete(jreq);
 
-	resp = etcd_conn_post(conn, "/v3/lease/timetolive", body);
+	resp = etcd_conn_post(conn, "/v3/lease/timetolive", body, true);
 	pfree(body);
 
 	root = parse_ok(&resp, "lease timetolive");
@@ -382,7 +423,7 @@ etcd_client_put(EtcdConn *conn, const char *key, int key_len,
 	body = cJSON_PrintUnformatted(jreq);
 	cJSON_Delete(jreq);
 
-	resp = etcd_conn_post(conn, "/v3/kv/put", body);
+	resp = etcd_conn_post(conn, "/v3/kv/put", body, true);
 	pfree(body);
 
 	root = parse_ok(&resp, "put");
@@ -403,15 +444,12 @@ etcd_client_delete_range(EtcdConn *conn, const char *key, int key_len,
 	char	   *body;
 	int64		deleted;
 
-	cJSON_AddStringToObject(jreq, "key", etcd_b64_encode(key, key_len));
-	if (range_end != NULL)
-		cJSON_AddStringToObject(jreq, "range_end",
-								etcd_b64_encode(range_end, range_end_len));
+	add_key_range(jreq, key, key_len, range_end, range_end_len);
 
 	body = cJSON_PrintUnformatted(jreq);
 	cJSON_Delete(jreq);
 
-	resp = etcd_conn_post(conn, "/v3/kv/deleterange", body);
+	resp = etcd_conn_post(conn, "/v3/kv/deleterange", body, true);
 	pfree(body);
 
 	root = parse_ok(&resp, "deleterange");

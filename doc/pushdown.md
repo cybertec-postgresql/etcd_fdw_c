@@ -16,7 +16,7 @@ recheck locally, so results are always correct.
 | `key ^@ 'p'` (starts-with) | prefix range | yes |
 | `key IN ('a','b',...)` | one get per key (multi-key fetch) | no (any deterministic collation) |
 | `ORDER BY key [ASC\|DESC]` | `sort_target=KEY`, `sort_order` | yes |
-| `LIMIT n` (no local filter) | `limit` | n/a |
+| `LIMIT n` (single table, no local filter, no other `ORDER BY`) | `limit` | n/a |
 
 Multiple key predicates combine into one tightened range. A contradictory set
 (e.g. `key = 'a' AND key = 'b'`) is recognised as empty and skips the request.
@@ -42,7 +42,8 @@ appear as a `Filter` in the plan and are applied by PostgreSQL.
 etcd compares keys byte-by-byte. PostgreSQL `<`/`>`/`ORDER BY` on `text` use the
 column's collation, which for locales like `en_US` does **not** match byte order.
 Pushing such comparisons down would yield wrong results, so `etcd_fdw` only
-pushes range/prefix/ORDER BY when the `key` column collation is `C` or `POSIX`.
+pushes range/prefix/ORDER BY when the collation in effect (the `key` column's,
+unless the predicate has a `COLLATE` clause) is `C` or `POSIX`.
 Equality is byte-exact for any deterministic collation and is always pushed.
 
 Declare the key column as `key text COLLATE "C"` to get full pushdown.

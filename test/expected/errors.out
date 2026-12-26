@@ -6,6 +6,43 @@ ERROR:  invalid option "bogus"
 -- non-positive timeout rejected
 CREATE SERVER bad2 FOREIGN DATA WRAPPER etcd_fdw OPTIONS (connect_timeout_ms '0');
 ERROR:  option "connect_timeout_ms" must be a positive integer (milliseconds)
+-- malformed numbers and empty lists rejected
+CREATE SERVER bad3 FOREIGN DATA WRAPPER etcd_fdw OPTIONS (max_retries 'abc');
+ERROR:  option "max_retries" must be a non-negative integer
+CREATE SERVER bad4 FOREIGN DATA WRAPPER etcd_fdw OPTIONS (request_timeout_ms '10s');
+ERROR:  option "request_timeout_ms" must be a positive integer (milliseconds)
+CREATE SERVER bad5 FOREIGN DATA WRAPPER etcd_fdw OPTIONS (endpoints ' , ');
+ERROR:  option "endpoints" must not be empty
+-- use_tls refuses plaintext endpoints, also if set in different places
+CREATE SERVER bad6 FOREIGN DATA WRAPPER etcd_fdw
+  OPTIONS (endpoints 'https://a:2379,http://b:2379', use_tls 'true');
+ERROR:  etcd_fdw: endpoint "http://b:2379" does not use TLS, but "use_tls" is enabled
+CREATE SERVER mixed FOREIGN DATA WRAPPER etcd_fdw OPTIONS (endpoints 'http://etcd:2379');
+ALTER SERVER mixed OPTIONS (ADD use_tls 'true');
+ERROR:  etcd_fdw: endpoint "http://etcd:2379" does not use TLS, but "use_tls" is enabled
+ALTER FOREIGN DATA WRAPPER etcd_fdw OPTIONS (ADD use_tls 'true');
+CREATE FOREIGN TABLE m_kv (key text COLLATE "C") SERVER mixed OPTIONS (prefix '/x/');
+SELECT * FROM m_kv;
+ERROR:  etcd_fdw: endpoint "http://etcd:2379" does not use TLS, but "use_tls" is enabled
+ALTER FOREIGN DATA WRAPPER etcd_fdw OPTIONS (DROP use_tls);
+-- options naming server-side files need pg_read_server_files
+CREATE ROLE regress_etcd_owner;
+ALTER SERVER mixed OWNER TO regress_etcd_owner;
+SET ROLE regress_etcd_owner;
+ALTER SERVER mixed OPTIONS (ADD cafile '/etc/passwd');
+ERROR:  permission denied to set the "cafile" option of an etcd_fdw server
+ALTER SERVER mixed OPTIONS (ADD certfile '/etc/passwd');
+ERROR:  permission denied to set the "certfile" option of an etcd_fdw server
+ALTER SERVER mixed OPTIONS (ADD keyfile '/etc/passwd');
+ERROR:  permission denied to set the "keyfile" option of an etcd_fdw server
+RESET ROLE;
+GRANT pg_read_server_files TO regress_etcd_owner;
+SET ROLE regress_etcd_owner;
+ALTER SERVER mixed OPTIONS (ADD cafile '/nonexistent');
+RESET ROLE;
+DROP FOREIGN TABLE m_kv;
+DROP SERVER mixed;
+DROP ROLE regress_etcd_owner;
 -- unreachable endpoint surfaces a connection error (no retries: fail fast)
 CREATE SERVER unreach FOREIGN DATA WRAPPER etcd_fdw
   OPTIONS (endpoints 'http://127.0.0.1:1', connect_timeout_ms '500',

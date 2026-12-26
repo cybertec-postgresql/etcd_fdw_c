@@ -13,6 +13,11 @@
 
 #include "postgres.h"
 
+#include "executor/executor.h"
+#include "miscadmin.h"
+#include "nodes/pathnodes.h"
+#include "parser/parsetree.h"
+
 #if PG_VERSION_NUM < 140000
 #error "etcd_fdw requires PostgreSQL 14 or later"
 #endif
@@ -79,6 +84,35 @@
 #else
 #define ETCD_SERVER_ACLCHECK(srvid, roleid) \
 	pg_foreign_server_aclcheck((srvid), (roleid), ACL_USAGE)
+#endif
+
+/*
+ * The role to access a relation as: the owner of the view it is reached through,
+ * or else the current user.  checkAsUser moved from the RTE to RTEPermissionInfo
+ * in PG16, which also made it available in RelOptInfo and ForeignScan.
+ */
+#if PG_VERSION_NUM >= 160000
+#define ETCD_REL_CHECKASUSER(root, rel) ((rel)->userid)
+#define ETCD_SCAN_CHECKASUSER(fsplan, estate) ((fsplan)->checkAsUser)
+#define ETCD_RESULTREL_USERID(rinfo, estate) \
+	ExecGetResultRelCheckAsUser((rinfo), (estate))
+#else
+#define ETCD_REL_CHECKASUSER(root, rel) \
+	(planner_rt_fetch((rel)->relid, (root))->checkAsUser)
+#define ETCD_SCAN_CHECKASUSER(fsplan, estate) \
+	(exec_rt_fetch((fsplan)->scan.scanrelid, (estate))->checkAsUser)
+
+static inline Oid
+ETCD_RESULTREL_USERID(ResultRelInfo *rinfo, EState *estate)
+{
+	Oid			userid;
+
+	/* a partition reached by tuple routing has no RTE of its own */
+	if (rinfo->ri_RangeTableIndex == 0 && rinfo->ri_RootResultRelInfo != NULL)
+		rinfo = rinfo->ri_RootResultRelInfo;
+	userid = exec_rt_fetch(rinfo->ri_RangeTableIndex, estate)->checkAsUser;
+	return OidIsValid(userid) ? userid : GetUserId();
+}
 #endif
 
 #endif							/* ETCD_FDW_COMPAT_H */

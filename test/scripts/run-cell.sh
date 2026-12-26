@@ -63,8 +63,8 @@ docker exec "$PG" bash -lc '
   make install >/dev/null
   chown -R postgres /build
 '
-docker exec -u postgres "$PG" bash -lc 'cd /build && make installcheck'
-status=$?
+status=0
+docker exec -u postgres "$PG" bash -lc 'cd /build && make installcheck' || status=$?
 
 if [ "$status" -ne 0 ]; then
   echo "--- regression.diffs ---"

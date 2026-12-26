@@ -27,8 +27,9 @@ extern void etcd_conn_fini(void);
 /*
  * Mark all cached connections in this backend for rebuild.  The next request
  * for each reconnects (re-reading TLS cert files and re-authenticating); the
- * old connection is freed then, not now, so a connection a running statement
- * still references is never freed underneath it.  Returns the number marked.
+ * old connection is freed at end of transaction, so a connection a running
+ * statement still references is never freed underneath it.  Returns the number
+ * marked.
  */
 extern int	etcd_conn_disconnect_all(void);
 
@@ -41,11 +42,14 @@ extern EtcdConn *etcd_conn_get(EtcdFdwOptions *opts);
 
 /*
  * POST json_body to an etcd JSON-gateway path (e.g. "/v3/kv/range").  Handles
- * endpoint failover, auth-token injection, and one transparent re-auth on 401.
- * The response body is palloc'd in the current memory context.
+ * endpoint failover, auth-token injection, and one transparent re-auth when the
+ * token is refused.  Pass repeatable = false for a request that must not be
+ * executed twice: if its outcome is unknown (reply lost, ambiguous 5xx) an error
+ * is raised instead of sending it again.  The response body is palloc'd in the
+ * current memory context.
  */
 extern EtcdHttpResponse etcd_conn_post(EtcdConn *conn, const char *path,
-									   const char *json_body);
+									   const char *json_body, bool repeatable);
 
 /*
  * One certificate from a TLS peer chain.  Dates are the raw libcurl strings,

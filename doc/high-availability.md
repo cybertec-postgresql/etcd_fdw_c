@@ -15,7 +15,8 @@ CREATE SERVER etcd FOREIGN DATA WRAPPER etcd_fdw OPTIONS (
 );
 ```
 
-A bare `host:port` is accepted and assumed to be `http://`.
+A bare `host:port` is accepted and assumed to be `http://`, or `https://` if
+`use_tls` is set.
 
 ## How failover and retries work
 
@@ -72,9 +73,13 @@ cluster has longer elections. Backoff waits honor query cancellation.
   (no torn reads).
 - **Writes are durable and synchronous.** `Put`/`DeleteRange`/`Txn` return only
   after etcd commits to a quorum; the call is synchronous (no client-side
-  buffering). Retries are safe: `Put` is idempotent, and a guarded
-  `UPDATE`/`DELETE` whose result was lost re-checks `mod_revision` on retry
-  (a no-op second apply surfaces as a `40001` to retry, never a double apply).
+  buffering). Unguarded puts and deletes are retried like reads: applying them
+  twice has the same result. A guarded `UPDATE`/`DELETE`, a rename, `INSERT ... ON CONFLICT
+  DO NOTHING`, or a lease grant/revoke is only retried if the failed attempt was
+  certainly not executed (no connection, HTTP 429, "no leader"). Otherwise it
+  fails with SQLSTATE `08007` ("could not determine whether etcd applied a
+  write"): check the current state before you repeat it. In contrast, `40001`
+  always means that nothing was written.
 - **Failures surface, they are never silent.** A truncated transfer becomes a
   transport error (retried/failed-over); an unparseable body becomes a clean
   `ERROR`. You never receive a short result that looks complete.

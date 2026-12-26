@@ -7,9 +7,9 @@ All options are passed via the standard `OPTIONS (...)` clause and validated by
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `endpoints` | text | `http://127.0.0.1:2379` | Comma-separated list of etcd client URLs (`host:port` or full URL). The first reachable endpoint is used; the rest provide failover. A bare `host:port` is assumed to be `http://`. |
-| `use_tls` | bool | `false` | Connect over HTTPS. Use `https://` URLs in `endpoints`. |
-| `cafile` | text | – | Path to a CA certificate bundle (PEM) used to verify the etcd server. |
+| `endpoints` | text | `http://127.0.0.1:2379` | Comma-separated list of etcd client URLs (`host:port` or full URL). The first reachable endpoint is used; the rest provide failover. A bare `host:port` is assumed to be `http://`, or `https://` with `use_tls`. |
+| `use_tls` | bool | `false` | Connect over HTTPS. `endpoints` must then be `https://` URLs or bare `host:port`; an `http://` endpoint is an error. |
+| `cafile` | text | – | Path to a CA certificate bundle (PEM) used to verify the etcd server. Setting this, `certfile` or `keyfile` requires the privileges of `pg_read_server_files`. |
 | `certfile` | text | – | Client certificate (PEM) for mutual TLS. |
 | `keyfile` | text | – | Client private key (PEM) for mutual TLS. |
 | `tls_verify` | bool | `true` | Verify the server certificate and hostname. Set `false` only for testing. |

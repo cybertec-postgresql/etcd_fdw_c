@@ -44,6 +44,9 @@ typedef struct EtcdScanSpec
 	 * The prefix is prepended at run time when strip_prefix is set.
 	 */
 	bool		param_key;
+
+	/* attnums of the columns the query reads; a 0 entry means all of them */
+	List	   *used_attrs;
 } EtcdScanSpec;
 
 /* Per-relation planning state stashed in RelOptInfo->fdw_private. */

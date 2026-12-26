@@ -78,7 +78,8 @@ typedef struct EtcdCompare
 {
 	const char *key;
 	int			key_len;
-	int64		mod_revision;	/* expected mod_revision (target = MOD, EQUAL) */
+	int64		mod_revision;	/* expected mod_revision (target = MOD, EQUAL);
+								 * 0 means the key must not exist */
 } EtcdCompare;
 
 typedef enum EtcdOpType
@@ -95,6 +96,8 @@ typedef struct EtcdOp
 	const char *value;			/* PUT only */
 	int			value_len;
 	int64		lease;			/* PUT only, 0 == none */
+	bool		ignore_value;	/* PUT only: keep the existing key's value */
+	bool		ignore_lease;	/* PUT only: keep the existing key's lease */
 } EtcdOp;
 
 /*
